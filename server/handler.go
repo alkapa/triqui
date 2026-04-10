@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -54,6 +55,7 @@ func NewHandler(prompter Prompter) *Handler {
 
 // Models handles GET /v1/models.
 func (h *Handler) Models(w http.ResponseWriter, _ *http.Request) {
+	slog.Info("models request", "count", len(h.models))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ModelsResponse{
 		Object: "list",
@@ -63,18 +65,30 @@ func (h *Handler) Models(w http.ResponseWriter, _ *http.Request) {
 
 // Completions handles POST /v1/chat/completions.
 func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
 	var req ChatCompletionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		slog.Warn("completions: invalid JSON", "error", err)
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
+
+	slog.Info("completions request",
+		"model", req.Model,
+		"messages", len(req.Messages),
+		"stream", req.Stream,
+	)
+
 	if len(req.Messages) == 0 {
+		slog.Warn("completions: empty messages", "model", req.Model)
 		writeError(w, http.StatusBadRequest, "messages must not be empty")
 		return
 	}
 
 	route, err := h.prompter.Resolve(req.Model)
 	if err != nil {
+		slog.Warn("completions: model not found", "model", req.Model, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -84,6 +98,7 @@ func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
 
 	chunks, promptErr := route.SendPrompt(r.Context(), route.Model, msgs)
 	if promptErr != nil {
+		slog.Error("completions: prompt failed", "model", req.Model, "error", promptErr)
 		writeError(w, http.StatusInternalServerError, "prompt failed: "+promptErr.Error())
 		return
 	}
@@ -95,6 +110,13 @@ func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.writeNonStream(w, id, req.Model, chunks)
 	}
+
+	slog.Info("completions complete",
+		"id", id,
+		"model", req.Model,
+		"stream", req.Stream,
+		"duration", time.Since(start),
+	)
 }
 
 func (h *Handler) writeNonStream(w http.ResponseWriter, id string, model string, chunks <-chan string) {
@@ -183,6 +205,7 @@ func writeSSE(w http.ResponseWriter, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	slog.Warn("http error response", "status", status, "message", msg)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(ErrorResponse{

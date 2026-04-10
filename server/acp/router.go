@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"triqui/config"
 	"triqui/server"
@@ -38,6 +39,7 @@ func NewRouter(agents map[string]*Agent, cfg *config.Config) *Router {
 		}
 	}
 
+	slog.Info("router initialized", "models", len(allModels))
 	return &Router{
 		models:    models,
 		allModels: allModels,
@@ -48,8 +50,10 @@ func NewRouter(agents map[string]*Agent, cfg *config.Config) *Router {
 func (r *Router) Resolve(modelID string) (server.PromptRoute, error) {
 	rt, ok := r.models[modelID]
 	if !ok {
+		slog.Warn("model not found", "model_id", modelID)
 		return server.PromptRoute{}, fmt.Errorf("model %q not found", modelID)
 	}
+	slog.Debug("model resolved", "model_id", modelID, "agent", rt.agent.name, "model", rt.model)
 	return server.PromptRoute{
 		Model: rt.model,
 		SendPrompt: func(ctx context.Context, model string, messages []server.Message) (<-chan string, error) {

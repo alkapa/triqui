@@ -4,6 +4,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -62,7 +63,10 @@ func NewInitCmd() *cobra.Command {
 				return fmt.Errorf("writing triqui.yaml: %w", writeErr)
 			}
 
-			fmt.Printf("Writing triqui.yaml with: %s\n", strings.Join(names, ", "))
+			slog.Info("config file written",
+				"path", "triqui.yaml",
+				"agents", strings.Join(names, ", "),
+			)
 			fmt.Println("Done! Edit triqui.yaml to customize model IDs.")
 			return nil
 		},

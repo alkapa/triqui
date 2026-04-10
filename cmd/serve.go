@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -37,12 +37,16 @@ func NewServeCmd() *cobra.Command {
 				return err
 			}
 
+			slog.Info("configuration loaded",
+				"port", cfg.Server.Port,
+				"agents", len(cfg.Agents),
+			)
+
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
 			agents := make(map[string]*acpbridge.Agent)
 			for _, agentCfg := range cfg.Agents {
-				fmt.Printf("Starting agent: %s\n", agentCfg.Name)
 				agent, agentErr := acpbridge.NewAgent(ctx, agentCfg.Name, agentCfg.Command)
 				if agentErr != nil {
 					for _, a := range agents {
@@ -65,26 +69,27 @@ func NewServeCmd() *cobra.Command {
 			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 			go func() {
-				fmt.Printf("Triqui listening on :%d\n", cfg.Server.Port)
+				slog.Info("server listening", "addr", srv.Addr)
 				if listenErr := srv.ListenAndServe(); listenErr != http.ErrServerClosed {
-					log.Fatalf("server error: %v", listenErr)
+					slog.Error("server error", "error", listenErr)
+					os.Exit(1)
 				}
 			}()
 
-			<-sigCh
-			fmt.Println("\nShutting down...")
+			sig := <-sigCh
+			slog.Info("received signal, shutting down", "signal", sig)
 
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer shutdownCancel()
 			if shutdownErr := srv.Shutdown(shutdownCtx); shutdownErr != nil {
-				log.Printf("shutdown error: %v", shutdownErr)
+				slog.Error("shutdown error", "error", shutdownErr)
 			}
 
 			for _, a := range agents {
 				a.Stop()
 			}
 
-			fmt.Println("Stopped.")
+			slog.Info("server stopped")
 			return nil
 		},
 	}
