@@ -1,3 +1,4 @@
+// Package acp implements ACP (Agent Client Protocol) client adapters for agent CLIs.
 package acp
 
 import (
@@ -12,25 +13,30 @@ import (
 	"github.com/coder/acp-go-sdk"
 )
 
+// Claude is an ACP client adapter for the Claude CLI.
 type Claude struct {
 	autoApprove bool
 }
 
-func (c *Claude) Completions(w http.ResponseWriter, r *http.Request) {
-	//TODO implement me
+// Completions handles POST /v1/chat/completions.
+func (c *Claude) Completions(_ http.ResponseWriter, _ *http.Request) {
+	// TODO implement me
 	panic("implement me")
 }
 
-func (c *Claude) Models(w http.ResponseWriter, r *http.Request){
-	//TODO implement me
+// Models handles GET /v1/models.
+func (c *Claude) Models(_ http.ResponseWriter, _ *http.Request) {
+	// TODO implement me
 	panic("implement me")
 }
 
+// NewClaude returns a new Claude ACP client.
 func NewClaude() *Claude {
 	return &Claude{}
 }
 
-func (c *Claude) RequestPermission(ctx context.Context, params acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+// RequestPermission implements acp.Client by prompting the user or auto-approving.
+func (c *Claude) RequestPermission(_ context.Context, params acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 	if c.autoApprove {
 		// Prefer an allow option if present; otherwise choose the first option.
 		for _, o := range params.Options {
@@ -63,7 +69,7 @@ func (c *Claude) RequestPermission(ctx context.Context, params acp.RequestPermis
 		}
 		idx := -1
 		_, _ = fmt.Sscanf(line, "%d", &idx)
-		idx = idx - 1
+		idx--
 		if idx >= 0 && idx < len(params.Options) {
 			return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Selected: &acp.RequestPermissionOutcomeSelected{OptionId: params.Options[idx].OptionId}}}, nil
 		}
@@ -71,7 +77,8 @@ func (c *Claude) RequestPermission(ctx context.Context, params acp.RequestPermis
 	}
 }
 
-func (c *Claude) SessionUpdate(ctx context.Context, params acp.SessionNotification) error {
+// SessionUpdate implements acp.Client by printing session updates to stdout.
+func (c *Claude) SessionUpdate(_ context.Context, params acp.SessionNotification) error {
 	u := params.Update
 	switch {
 	case u.AgentMessageChunk != nil:
@@ -96,24 +103,26 @@ func (c *Claude) SessionUpdate(ctx context.Context, params acp.SessionNotificati
 	return nil
 }
 
-func (c *Claude) WriteTextFile(ctx context.Context, params acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
+// WriteTextFile implements acp.Client by writing a file to disk.
+func (c *Claude) WriteTextFile(_ context.Context, params acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
 	if !filepath.IsAbs(params.Path) {
 		return acp.WriteTextFileResponse{}, fmt.Errorf("path must be absolute: %s", params.Path)
 	}
 	dir := filepath.Dir(params.Path)
 	if dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return acp.WriteTextFileResponse{}, fmt.Errorf("mkdir %s: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(params.Path, []byte(params.Content), 0o644); err != nil {
+	if err := os.WriteFile(params.Path, []byte(params.Content), 0o600); err != nil {
 		return acp.WriteTextFileResponse{}, fmt.Errorf("write %s: %w", params.Path, err)
 	}
 	fmt.Printf("[Client] Wrote %d bytes to %s\n", len(params.Content), params.Path)
 	return acp.WriteTextFileResponse{}, nil
 }
 
-func (c *Claude) ReadTextFile(ctx context.Context, params acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
+// ReadTextFile implements acp.Client by reading a file from disk.
+func (c *Claude) ReadTextFile(_ context.Context, params acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
 	if !filepath.IsAbs(params.Path) {
 		return acp.ReadTextFileResponse{}, fmt.Errorf("path must be absolute: %s", params.Path)
 	}
@@ -140,29 +149,32 @@ func (c *Claude) ReadTextFile(ctx context.Context, params acp.ReadTextFileReques
 	return acp.ReadTextFileResponse{Content: content}, nil
 }
 
-// Optional/UNSTABLE terminal methods: implement as no-ops for example
-func (c *Claude) CreateTerminal(ctx context.Context, params acp.CreateTerminalRequest) (acp.CreateTerminalResponse, error) {
+// CreateTerminal implements acp.Client as a no-op stub.
+func (c *Claude) CreateTerminal(_ context.Context, params acp.CreateTerminalRequest) (acp.CreateTerminalResponse, error) {
 	fmt.Printf("[Client] CreateTerminal: %v\n", params)
 	return acp.CreateTerminalResponse{TerminalId: "term-1"}, nil
 }
 
-func (c *Claude) TerminalOutput(ctx context.Context, params acp.TerminalOutputRequest) (acp.TerminalOutputResponse, error) {
+// TerminalOutput implements acp.Client as a no-op stub.
+func (c *Claude) TerminalOutput(_ context.Context, params acp.TerminalOutputRequest) (acp.TerminalOutputResponse, error) {
 	fmt.Printf("[Client] TerminalOutput: %v\n", params)
 	return acp.TerminalOutputResponse{Output: "", Truncated: false}, nil
 }
 
-func (c *Claude) ReleaseTerminal(ctx context.Context, params acp.ReleaseTerminalRequest) (acp.ReleaseTerminalResponse, error) {
+// ReleaseTerminal implements acp.Client as a no-op stub.
+func (c *Claude) ReleaseTerminal(_ context.Context, params acp.ReleaseTerminalRequest) (acp.ReleaseTerminalResponse, error) {
 	fmt.Printf("[Client] ReleaseTerminal: %v\n", params)
 	return acp.ReleaseTerminalResponse{}, nil
 }
 
-func (c *Claude) WaitForTerminalExit(ctx context.Context, params acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
+// WaitForTerminalExit implements acp.Client as a no-op stub.
+func (c *Claude) WaitForTerminalExit(_ context.Context, params acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
 	fmt.Printf("[Client] WaitForTerminalExit: %v\n", params)
 	return acp.WaitForTerminalExitResponse{}, nil
 }
 
-// KillTerminalCommand implements acp.Client.
-func (c *Claude) KillTerminalCommand(ctx context.Context, params acp.KillTerminalCommandRequest) (acp.KillTerminalCommandResponse, error) {
+// KillTerminalCommand implements acp.Client as a no-op stub.
+func (c *Claude) KillTerminalCommand(_ context.Context, params acp.KillTerminalCommandRequest) (acp.KillTerminalCommandResponse, error) {
 	fmt.Printf("[Client] KillTerminalCommand: %v\n", params)
 	return acp.KillTerminalCommandResponse{}, nil
 }
