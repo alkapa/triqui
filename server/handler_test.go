@@ -1,6 +1,12 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -220,3 +226,683 @@ type stubPrompter struct{}
 
 func (s stubPrompter) Resolve(_ string) (PromptRoute, error) { return nil, nil }
 func (s stubPrompter) Models() []Model                       { return nil }
+
+// fakePromptRoute returns pre-loaded chunks from a channel.
+type fakePromptRoute struct {
+	chunks []SendPromptResponse
+	err    error
+}
+
+func (f *fakePromptRoute) SendPrompt(_ context.Context, _ *SendPromptRequest) (<-chan SendPromptResponse, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	ch := make(chan SendPromptResponse, len(f.chunks))
+	for _, c := range f.chunks {
+		ch <- c
+	}
+	close(ch)
+	return ch, nil
+}
+
+// fakePrompter implements Prompter with configurable behavior.
+type fakePrompter struct {
+	models     []Model
+	route      PromptRoute
+	resolveErr error
+}
+
+func (f *fakePrompter) Resolve(_ string) (PromptRoute, error) {
+	if f.resolveErr != nil {
+		return nil, f.resolveErr
+	}
+	return f.route, nil
+}
+
+func (f *fakePrompter) Models() []Model {
+	return f.models
+}
+
+// --- parseInput tests ---
+
+func TestParseInput_stringInput(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "simple string becomes single user message",
+			args: args{
+				raw:          json.RawMessage(`"Hello, world!"`),
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "user", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 1) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "Hello, world!", msgs[0].Content[0].Text)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseInput_withInstructions(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	instr := "You are helpful."
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "instructions prepended as developer message",
+			args: args{
+				raw:          json.RawMessage(`"Hi"`),
+				instructions: &instr,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 2) &&
+					assert.Equal(t, "developer", msgs[0].Role) &&
+					assert.Equal(t, "You are helpful.", msgs[0].Content[0].Text) &&
+					assert.Equal(t, "user", msgs[1].Role) &&
+					assert.Equal(t, "Hi", msgs[1].Content[0].Text)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseInput_messageArray_stringContent(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "array with string content",
+			args: args{
+				raw:          json.RawMessage(`[{"type":"message","role":"user","content":"Hello"}]`),
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "user", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 1) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "Hello", msgs[0].Content[0].Text)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseInput_messageArray_contentParts(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "array with input_text and input_image content parts",
+			args: args{
+				raw: json.RawMessage(`[{"type":"message","role":"user","content":[
+					{"type":"input_text","text":"Describe this"},
+					{"type":"input_image","image_url":"data:image/png;base64,iVBOR"}
+				]}]`),
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "user", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 2) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "Describe this", msgs[0].Content[0].Text) &&
+					assert.Equal(t, ContentImage, msgs[0].Content[1].Kind) &&
+					assert.Equal(t, "iVBOR", msgs[0].Content[1].ImageB64) &&
+					assert.Equal(t, "image/png", msgs[0].Content[1].MimeType)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseInput_emptyInput(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "nil raw returns empty slice",
+			args: args{
+				raw:          nil,
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Empty(t, msgs)
+			},
+			assertError: assert.NoError,
+		},
+		{
+			name: "null raw returns empty slice",
+			args: args{
+				raw:          json.RawMessage(`null`),
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Empty(t, msgs)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseInput_invalidJSON(t *testing.T) {
+	type args struct {
+		raw          json.RawMessage
+		instructions *string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "invalid JSON returns error",
+			args: args{
+				raw:          json.RawMessage(`{invalid`),
+				instructions: nil,
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Nil(t, i)
+			},
+			assertError: assert.Error,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseInput(tt.args.raw, tt.args.instructions)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+// --- Models handler test ---
+
+func TestModels_returnsListModelsResponse(t *testing.T) {
+	tests := []struct {
+		name        string
+		models      []Model
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "returns list of models",
+			models: []Model{
+				{ID: "claude-sonnet", OwnedBy: "anthropic"},
+				{ID: "gpt-4", OwnedBy: "openai"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusOK, rec.Code) {
+					return false
+				}
+				var resp modelsResponse
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Equal(t, "list", resp.Object) &&
+					assert.Len(t, resp.Data, 2) &&
+					assert.Equal(t, "claude-sonnet", resp.Data[0].ID) &&
+					assert.Equal(t, "model", resp.Data[0].Object) &&
+					assert.Equal(t, "anthropic", resp.Data[0].OwnedBy) &&
+					assert.Equal(t, "gpt-4", resp.Data[1].ID)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fp := &fakePrompter{models: tt.models}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			h.Models(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+// --- Responses handler tests ---
+
+func TestResponses_invalidJSON(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "invalid JSON returns 400",
+			body: `{not valid json`,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusBadRequest, rec.Code) {
+					return false
+				}
+				var resp errorResponse
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Equal(t, "invalid_request_error", resp.Error.Type)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(&fakePrompter{})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tt.body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_missingModel(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "empty model returns 400",
+			body: `{"model":"","input":"hi"}`,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusBadRequest, rec.Code) {
+					return false
+				}
+				var resp errorResponse
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Equal(t, "invalid_request_error", resp.Error.Type) &&
+					assert.Contains(t, resp.Error.Message, "model is required")
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(&fakePrompter{})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tt.body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_modelNotFound(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "unknown model returns 404",
+			body: `{"model":"unknown-model","input":"hello"}`,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusNotFound, rec.Code) {
+					return false
+				}
+				var resp errorResponse
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Equal(t, "model_not_found", resp.Error.Type)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fp := &fakePrompter{resolveErr: errors.New("not found")}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tt.body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_nonStream_textOnly(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "text chunks collected into single output_text",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "Hello"},
+				{Kind: ChunkText, Text: ", world!"},
+				{Kind: ChunkThought, Text: "thinking"}, // should be ignored
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusOK, rec.Code) {
+					return false
+				}
+				var resp responseObject
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Equal(t, "response", resp.Object) &&
+					assert.Equal(t, "completed", resp.Status) &&
+					assert.Equal(t, "test-model", resp.Model) &&
+					assert.Len(t, resp.Output, 1) &&
+					assert.Equal(t, "message", resp.Output[0].Type) &&
+					assert.Equal(t, "assistant", resp.Output[0].Role) &&
+					assert.Equal(t, "completed", resp.Output[0].Status) &&
+					assert.Len(t, resp.Output[0].Content, 1) &&
+					assert.Equal(t, "output_text", resp.Output[0].Content[0].Type) &&
+					assert.Equal(t, "Hello, world!", resp.Output[0].Content[0].Text) &&
+					assert.NotNil(t, resp.Output[0].Content[0].Annotations) &&
+					assert.NotNil(t, resp.CompletedAt) &&
+					assert.Contains(t, resp.ID, "resp_") &&
+					assert.Contains(t, resp.Output[0].ID, "msg_")
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			fp := &fakePrompter{route: route}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			body := `{"model":"test-model","input":"hi","stream":false}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_nonStream_withImage(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "text and image chunks in output",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "Here is an image:"},
+				{Kind: ChunkImage, ImageB64: "iVBOR", MimeType: "image/png"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusOK, rec.Code) {
+					return false
+				}
+				var resp responseObject
+				err := json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.NoError(t, err) &&
+					assert.Len(t, resp.Output[0].Content, 2) &&
+					assert.Equal(t, "output_text", resp.Output[0].Content[0].Type) &&
+					assert.Equal(t, "Here is an image:", resp.Output[0].Content[0].Text) &&
+					assert.Equal(t, "output_image", resp.Output[0].Content[1].Type) &&
+					assert.Equal(t, "data:image/png;base64,iVBOR", resp.Output[0].Content[1].ImageURL)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			fp := &fakePrompter{route: route}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			body := `{"model":"test-model","input":"hi","stream":false}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_stream_textOnly(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "SSE event sequence for text-only streaming",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "Hello"},
+				{Kind: ChunkText, Text: " world"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+
+				// Check SSE headers.
+				if !assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type")) {
+					return false
+				}
+
+				body := rec.Body.String()
+				events := parseSSEEvents(body)
+
+				// Expect: created, in_progress, output_item.added, content_part.added,
+				//         2x output_text.delta, output_text.done, content_part.done,
+				//         output_item.done, completed = 10 events
+				if !assert.Len(t, events, 10) {
+					return false
+				}
+
+				return assert.Equal(t, "response.created", events[0].eventType) &&
+					assert.Equal(t, "response.in_progress", events[1].eventType) &&
+					assert.Equal(t, "response.output_item.added", events[2].eventType) &&
+					assert.Equal(t, "response.content_part.added", events[3].eventType) &&
+					assert.Equal(t, "response.output_text.delta", events[4].eventType) &&
+					assert.Equal(t, "response.output_text.delta", events[5].eventType) &&
+					assert.Equal(t, "response.output_text.done", events[6].eventType) &&
+					assert.Equal(t, "response.content_part.done", events[7].eventType) &&
+					assert.Equal(t, "response.output_item.done", events[8].eventType) &&
+					assert.Equal(t, "response.completed", events[9].eventType) &&
+					// Check delta content
+					assert.Contains(t, events[4].data, `"delta":"Hello"`) &&
+					assert.Contains(t, events[5].data, `"delta":" world"`) &&
+					// Check final text
+					assert.Contains(t, events[6].data, `"text":"Hello world"`)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			fp := &fakePrompter{route: route}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			body := `{"model":"test-model","input":"hi","stream":true}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestResponses_stream_eventSequenceNumbers(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "sequence numbers are monotonically increasing",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "A"},
+				{Kind: ChunkText, Text: "B"},
+				{Kind: ChunkText, Text: "C"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				body := rec.Body.String()
+				events := parseSSEEvents(body)
+
+				for idx, ev := range events {
+					var raw map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(ev.data), &raw); err != nil {
+						return assert.Fail(t, "failed to parse event data", "event %d: %v", idx, err)
+					}
+					var seqNum int
+					if err := json.Unmarshal(raw["sequence_number"], &seqNum); err != nil {
+						return assert.Fail(t, "failed to parse sequence_number", "event %d: %v", idx, err)
+					}
+					if !assert.Equal(t, idx, seqNum, "event %d has wrong sequence_number", idx) {
+						return false
+					}
+				}
+				return true
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.NoError(t, err)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			fp := &fakePrompter{route: route}
+			h := NewHandler(fp)
+			rec := httptest.NewRecorder()
+			body := `{"model":"test-model","input":"hi","stream":true}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			h.Responses(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+// sseEvent holds a parsed SSE event.
+type sseEvent struct {
+	eventType string
+	data      string
+}
+
+// parseSSEEvents parses SSE-formatted text into individual events.
+func parseSSEEvents(body string) []sseEvent {
+	var events []sseEvent
+	blocks := strings.Split(body, "\n\n")
+	for _, block := range blocks {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+		var ev sseEvent
+		for _, line := range strings.Split(block, "\n") {
+			if strings.HasPrefix(line, "event: ") {
+				ev.eventType = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				ev.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		if ev.eventType != "" {
+			events = append(events, ev)
+		}
+	}
+	return events
+}
