@@ -1,0 +1,10 @@
+# Binary
+triqui
+
+# Test artifacts
+*.test
+*.out
+cover.out
+
+# IDE
+.idea/
