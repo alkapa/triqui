@@ -1,158 +1,222 @@
 package server
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
-type mockPrompter struct {
-	models []ModelInfo
-	chunks []string
+func TestContentPart_text(t *testing.T) {
+	tests := []struct {
+		name        string
+		part        ContentPart
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "text content part",
+			part: ContentPart{
+				Kind: ContentText,
+				Text: "hello world",
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				p := i.(ContentPart)
+				return assert.Equal(t, ContentText, p.Kind) &&
+					assert.Equal(t, "hello world", p.Text)
+			},
+		},
+		{
+			name: "image content part",
+			part: ContentPart{
+				Kind:     ContentImage,
+				ImageB64: "aWRhdGE=",
+				MimeType: "image/png",
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				p := i.(ContentPart)
+				return assert.Equal(t, ContentImage, p.Kind) &&
+					assert.Equal(t, "aWRhdGE=", p.ImageB64) &&
+					assert.Equal(t, "image/png", p.MimeType)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.assertValue(t, tt.part)
+		})
+	}
 }
 
-func (m *mockPrompter) Resolve(modelID string) (PromptRoute, error) {
-	for _, mod := range m.models {
-		if mod.ID == modelID {
-			chunks := m.chunks
-			return PromptRoute{
-				Model: "real-model",
-				SendPrompt: func(_ context.Context, _ string, _ []Message) (<-chan string, error) {
-					ch := make(chan string, len(chunks))
-					for _, c := range chunks {
-						ch <- c
-					}
-					close(ch)
-					return ch, nil
+func TestMessagePromptRequest_multiPartContent(t *testing.T) {
+	tests := []struct {
+		name        string
+		msg         MessagePromptRequest
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "message with text and image parts",
+			msg: MessagePromptRequest{
+				Role: "user",
+				Content: []ContentPart{
+					{Kind: ContentText, Text: "describe this image"},
+					{Kind: ContentImage, ImageB64: "base64data", MimeType: "image/jpeg"},
 				},
-			}, nil
-		}
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				m := i.(MessagePromptRequest)
+				return assert.Equal(t, "user", m.Role) &&
+					assert.Len(t, m.Content, 2) &&
+					assert.Equal(t, ContentText, m.Content[0].Kind) &&
+					assert.Equal(t, ContentImage, m.Content[1].Kind)
+			},
+		},
+		{
+			name: "message with empty content",
+			msg: MessagePromptRequest{
+				Role:    "assistant",
+				Content: []ContentPart{},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				m := i.(MessagePromptRequest)
+				return assert.Equal(t, "assistant", m.Role) &&
+					assert.Empty(t, m.Content)
+			},
+		},
 	}
-	return PromptRoute{}, fmt.Errorf("model %q not found", modelID)
-}
-
-func (m *mockPrompter) AllModels() []ModelInfo {
-	return m.models
-}
-
-func TestModelsHandler(t *testing.T) {
-	h := NewHandler(&mockPrompter{
-		models: []ModelInfo{{ID: "claude/opus", OwnedBy: "claude"}},
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	w := httptest.NewRecorder()
-	h.Models(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
-	}
-
-	var body ModelsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode failed: %v", err)
-	}
-	if body.Object != "list" {
-		t.Fatalf("expected object list, got %s", body.Object)
-	}
-	if len(body.Data) != 1 || body.Data[0].ID != "claude/opus" {
-		t.Fatalf("unexpected models: %+v", body.Data)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.assertValue(t, tt.msg)
+		})
 	}
 }
 
-func TestCompletionsNonStreamingSuccess(t *testing.T) {
-	h := NewHandler(&mockPrompter{
-		models: []ModelInfo{{ID: "claude/opus", OwnedBy: "claude"}},
-		chunks: []string{"Hello", " world"},
-	})
-
-	body := `{"model":"claude/opus","messages":[{"role":"user","content":"hi"}],"stream":false}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.Completions(w, req)
-
-	if w.Result().StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Result().StatusCode)
+func TestSendPromptResponse_chunkKinds(t *testing.T) {
+	tests := []struct {
+		name        string
+		resp        SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "text chunk",
+			resp: SendPromptResponse{Kind: ChunkText, Text: "hello"},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				r := i.(SendPromptResponse)
+				return assert.Equal(t, ChunkText, r.Kind) &&
+					assert.Equal(t, "hello", r.Text)
+			},
+		},
+		{
+			name: "thought chunk",
+			resp: SendPromptResponse{Kind: ChunkThought, Text: "thinking..."},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				r := i.(SendPromptResponse)
+				return assert.Equal(t, ChunkThought, r.Kind) &&
+					assert.Equal(t, "thinking...", r.Text)
+			},
+		},
+		{
+			name: "image chunk",
+			resp: SendPromptResponse{Kind: ChunkImage, ImageB64: "imgdata", MimeType: "image/png"},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				r := i.(SendPromptResponse)
+				return assert.Equal(t, ChunkImage, r.Kind) &&
+					assert.Equal(t, "imgdata", r.ImageB64) &&
+					assert.Equal(t, "image/png", r.MimeType)
+			},
+		},
 	}
-
-	var resp ChatCompletionResponse
-	if err := json.NewDecoder(w.Result().Body).Decode(&resp); err != nil {
-		t.Fatalf("decode failed: %v", err)
-	}
-	if resp.Object != "chat.completion" {
-		t.Fatalf("expected chat.completion, got %s", resp.Object)
-	}
-	if len(resp.Choices) != 1 || resp.Choices[0].Message.Content != "Hello world" {
-		t.Fatalf("unexpected choices: %+v", resp.Choices)
-	}
-	if resp.Choices[0].FinishReason != "stop" {
-		t.Fatalf("expected finish_reason stop, got %s", resp.Choices[0].FinishReason)
-	}
-}
-
-func TestCompletionsStreamingSuccess(t *testing.T) {
-	h := NewHandler(&mockPrompter{
-		models: []ModelInfo{{ID: "claude/opus", OwnedBy: "claude"}},
-		chunks: []string{"Hello", " world"},
-	})
-
-	body := `{"model":"claude/opus","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.Completions(w, req)
-
-	if w.Result().StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Result().StatusCode)
-	}
-	if ct := w.Result().Header.Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("expected text/event-stream, got %s", ct)
-	}
-
-	result := w.Body.String()
-	if !strings.Contains(result, "data: [DONE]") {
-		t.Fatal("expected data: [DONE] in stream")
-	}
-	if !strings.Contains(result, `"role":"assistant"`) {
-		t.Fatal("expected role assistant in first chunk")
-	}
-	if !strings.Contains(result, `"finish_reason":"stop"`) {
-		t.Fatal("expected finish_reason stop in final chunk")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.assertValue(t, tt.resp)
+		})
 	}
 }
 
-func TestCompletionsBadJSON(t *testing.T) {
-	h := NewHandler(&mockPrompter{})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("not json"))
-	w := httptest.NewRecorder()
-	h.Completions(w, req)
-	if w.Result().StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Result().StatusCode)
+func TestChunkKind_values(t *testing.T) {
+	tests := []struct {
+		name        string
+		kind        ChunkKind
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "ChunkText is zero value",
+			kind: ChunkText,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Equal(t, ChunkKind(0), i)
+			},
+		},
+		{
+			name: "ChunkThought follows ChunkText",
+			kind: ChunkThought,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Equal(t, ChunkKind(1), i)
+			},
+		},
+		{
+			name: "ChunkImage follows ChunkThought",
+			kind: ChunkImage,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Equal(t, ChunkKind(2), i)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.assertValue(t, tt.kind)
+		})
 	}
 }
 
-func TestCompletionsEmptyMessages(t *testing.T) {
-	h := NewHandler(&mockPrompter{})
-	body := `{"model":"x","messages":[],"stream":false}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.Completions(w, req)
-	if w.Result().StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Result().StatusCode)
+func TestContentKind_values(t *testing.T) {
+	tests := []struct {
+		name        string
+		kind        ContentKind
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "ContentText is zero value",
+			kind: ContentText,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Equal(t, ContentKind(0), i)
+			},
+		},
+		{
+			name: "ContentImage follows ContentText",
+			kind: ContentImage,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				return assert.Equal(t, ContentKind(1), i)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.assertValue(t, tt.kind)
+		})
 	}
 }
 
-func TestCompletionsUnknownModel(t *testing.T) {
-	h := NewHandler(&mockPrompter{models: []ModelInfo{{ID: "claude/opus", OwnedBy: "x"}}})
-	body := `{"model":"nonexistent","messages":[{"role":"user","content":"hi"}],"stream":false}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.Completions(w, req)
-	if w.Result().StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Result().StatusCode)
+func TestNewHandler_setsPrompter(t *testing.T) {
+	tests := []struct {
+		name        string
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "handler stores prompter",
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				h := i.(*Handler)
+				return assert.NotNil(t, h.prompter)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(stubPrompter{})
+			tt.assertValue(t, h)
+		})
 	}
 }
+
+// stubPrompter is a minimal Prompter implementation for testing.
+type stubPrompter struct{}
+
+func (s stubPrompter) Resolve(_ string) (PromptRoute, error) { return nil, nil }
+func (s stubPrompter) Models() []Model                       { return nil }

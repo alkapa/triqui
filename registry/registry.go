@@ -17,7 +17,7 @@ type KnownCLI struct {
 var known = []KnownCLI{
 	{
 		Name:    "claude",
-		Command: "npx -y @zed-industries/claude-agent-acp",
+		Command: "npx -y @agentclientprotocol/claude-agent-acp",
 		Models: []Model{
 			{ID: "claude/haiku", Model: "haiku"},
 			{ID: "claude/sonnet", Model: "sonnet"},

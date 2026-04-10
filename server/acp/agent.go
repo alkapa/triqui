@@ -16,13 +16,33 @@ import (
 
 var errNotPermitted = errors.New("operation not permitted: triqui runs in read-only proxy mode")
 
+// ChunkKind distinguishes the type of response chunk from an agent.
+type ChunkKind int
+
+const (
+	// ChunkText is a text chunk from the agent's response.
+	ChunkText ChunkKind = iota
+	// ChunkThought is a thought/reasoning chunk from the agent.
+	ChunkThought
+	// ChunkImage is an image chunk from the agent's response.
+	ChunkImage
+)
+
+// Chunk is a single piece of agent output captured from SessionUpdate events.
+type Chunk struct {
+	Kind     ChunkKind
+	Text     string // ChunkText and ChunkThought
+	ImageB64 string // ChunkImage
+	MimeType string // ChunkImage
+}
+
 // Agent wraps an ACP subprocess and implements acp.Client in deny-all mode.
 type Agent struct {
 	name   string
 	conn   *acpsdk.ClientSideConnection
 	cmd    *exec.Cmd
 	mu     sync.Mutex
-	chunks chan string
+	chunks chan Chunk
 }
 
 // RequestPermission always cancels — triqui is a read-only proxy.
@@ -39,12 +59,27 @@ func (a *Agent) RequestPermission(_ context.Context, req acpsdk.RequestPermissio
 	}, nil
 }
 
-// SessionUpdate captures text chunks from agent messages.
+// SessionUpdate captures chunks from agent messages and thoughts.
 func (a *Agent) SessionUpdate(_ context.Context, params acpsdk.SessionNotification) error {
 	u := params.Update
-	if u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
-		a.chunks <- u.AgentMessageChunk.Content.Text.Text
+
+	if u.AgentMessageChunk != nil {
+		c := u.AgentMessageChunk.Content
+		if c.Text != nil {
+			a.chunks <- Chunk{Kind: ChunkText, Text: c.Text.Text}
+		}
+		if c.Image != nil {
+			a.chunks <- Chunk{Kind: ChunkImage, ImageB64: c.Image.Data, MimeType: c.Image.MimeType}
+		}
 	}
+
+	if u.AgentThoughtChunk != nil {
+		c := u.AgentThoughtChunk.Content
+		if c.Text != nil {
+			a.chunks <- Chunk{Kind: ChunkThought, Text: c.Text.Text}
+		}
+	}
+
 	return nil
 }
 
@@ -88,20 +123,6 @@ func (a *Agent) ReleaseTerminal(_ context.Context, _ acpsdk.ReleaseTerminalReque
 func (a *Agent) WaitForTerminalExit(_ context.Context, _ acpsdk.WaitForTerminalExitRequest) (acpsdk.WaitForTerminalExitResponse, error) {
 	slog.Warn("terminal wait denied", "agent", a.name)
 	return acpsdk.WaitForTerminalExitResponse{}, errNotPermitted
-}
-
-// Message represents a chat message for prompt translation.
-type Message struct {
-	Role    string
-	Content string
-}
-
-func buildPromptText(messages []Message) string {
-	parts := make([]string, len(messages))
-	for i, m := range messages {
-		parts[i] = fmt.Sprintf("[%s] %s", m.Role, m.Content)
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 // NewAgent launches a CLI subprocess and initializes an ACP connection.
@@ -151,12 +172,12 @@ func NewAgent(ctx context.Context, name string, command string) (*Agent, error) 
 }
 
 // SendPrompt creates a new ACP session, sets the model, and sends a prompt.
-// It returns a channel of text chunks that will be closed when the response is complete.
-func (a *Agent) SendPrompt(ctx context.Context, model string, messages []Message) (<-chan string, error) {
-	slog.Info("send prompt", "agent", a.name, "model", model, "messages", len(messages))
+// It returns a channel of Chunk values that will be closed when the response is complete.
+func (a *Agent) SendPrompt(ctx context.Context, model string, blocks []acpsdk.ContentBlock) (<-chan Chunk, error) {
+	slog.Info("send prompt", "agent", a.name, "model", model, "blocks", len(blocks))
 	a.mu.Lock()
 
-	ch := make(chan string, 100)
+	ch := make(chan Chunk, 100)
 	a.chunks = ch
 
 	sess, err := a.conn.NewSession(ctx, acpsdk.NewSessionRequest{
@@ -182,8 +203,6 @@ func (a *Agent) SendPrompt(ctx context.Context, model string, messages []Message
 	}
 	slog.Debug("model set", "agent", a.name, "model", model, "session_id", sess.SessionId)
 
-	promptText := buildPromptText(messages)
-
 	go func() {
 		defer func() {
 			close(ch)
@@ -193,7 +212,7 @@ func (a *Agent) SendPrompt(ctx context.Context, model string, messages []Message
 		}()
 		_, promptErr := a.conn.Prompt(ctx, acpsdk.PromptRequest{
 			SessionId: sess.SessionId,
-			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(promptText)},
+			Prompt:    blocks,
 		})
 		if promptErr != nil {
 			slog.Error("prompt error", "agent", a.name, "session_id", sess.SessionId, "error", promptErr)

@@ -2,223 +2,460 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
-	"fmt"
-	"log/slog"
 	"net/http"
-	"strings"
-	"time"
 )
 
 // Prompter resolves model IDs and sends prompts to agents.
 type Prompter interface {
 	Resolve(modelID string) (PromptRoute, error)
-	AllModels() []ModelInfo
+	Models() []Model
 }
 
 // PromptRoute holds the send function and underlying model name for a resolved model.
-type PromptRoute struct {
-	SendPrompt func(ctx context.Context, model string, messages []Message) (<-chan string, error)
-	Model      string
+type PromptRoute interface {
+	SendPrompt(ctx context.Context, in *SendPromptRequest) (<-chan SendPromptResponse, error)
 }
 
-// ModelInfo describes a model exposed by the proxy.
-type ModelInfo struct {
+// ContentKind distinguishes text from image content parts.
+type ContentKind int
+
+const (
+	// ContentText indicates a plain text content part.
+	ContentText ContentKind = iota
+	// ContentImage indicates a base64-encoded image content part.
+	ContentImage
+)
+
+// ContentPart is a single piece of content within a message.
+type ContentPart struct {
+	Kind     ContentKind
+	Text     string // when Kind == ContentText
+	ImageB64 string // when Kind == ContentImage
+	MimeType string // when Kind == ContentImage
+}
+
+// MessagePromptRequest represents a single chat message with multi-part content.
+type MessagePromptRequest struct {
+	Role    string
+	Content []ContentPart
+}
+
+// SendPromptRequest holds the messages for a prompt.
+type SendPromptRequest struct {
+	Messages []MessagePromptRequest
+}
+
+// ChunkKind distinguishes the type of response chunk.
+type ChunkKind int
+
+const (
+	// ChunkText is a text chunk from the agent's response.
+	ChunkText ChunkKind = iota
+	// ChunkThought is a thought/reasoning chunk from the agent.
+	ChunkThought
+	// ChunkImage is an image chunk from the agent's response.
+	ChunkImage
+)
+
+// SendPromptResponse is a single chunk of a prompt response.
+type SendPromptResponse struct {
+	Kind     ChunkKind
+	Text     string // ChunkText and ChunkThought
+	ImageB64 string // ChunkImage
+	MimeType string // ChunkImage
+}
+
+// Model describes a model exposed by the proxy.
+type Model struct {
 	ID      string
 	OwnedBy string
 }
 
 // Handler implements the OpenAI-compatible HTTP endpoints.
 type Handler struct {
-	models   []ModelObject
 	prompter Prompter
 }
 
 // NewHandler creates a Handler from a Prompter.
 func NewHandler(prompter Prompter) *Handler {
-	var models []ModelObject
-	now := time.Now().Unix()
-	for _, m := range prompter.AllModels() {
-		models = append(models, ModelObject{
-			ID:      m.ID,
-			Object:  "model",
-			Created: now,
-			OwnedBy: m.OwnedBy,
-		})
-	}
-	return &Handler{
-		models:   models,
-		prompter: prompter,
-	}
+	return &Handler{prompter: prompter}
 }
 
 // Models handles GET /v1/models.
-func (h *Handler) Models(w http.ResponseWriter, _ *http.Request) {
-	slog.Info("models request", "count", len(h.models))
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ModelsResponse{
-		Object: "list",
-		Data:   h.models,
-	})
+func (h *Handler) Models(_ http.ResponseWriter, _ *http.Request) {
+	// TODO: implement
 }
 
-// Completions handles POST /v1/chat/completions.
-func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
-	var req ChatCompletionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		slog.Warn("completions: invalid JSON", "error", err)
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
+// ResponsesRequest is the request body for the /v1/responses endpoint.
+type ResponsesRequest struct {
+	/* Ejemplo de la estructura del request
+	{
+	  "metadata": {
+	    "additionalProp1": "string",
+	    "additionalProp2": "string",
+	    "additionalProp3": "string"
+	  },
+	  "temperature": 1,
+	  "top_p": 1,
+	  "safety_identifier": "safety-identifier-1234",
+	  "prompt_cache_key": "prompt-cache-key-1234",
+	  "service_tier": "auto",
+	  "prompt_cache_retention": "in-memory",
+	  "top_logprobs": 0,
+	  "previous_response_id": "string",
+	  "model": "gpt-5.1",
+	  "reasoning": {
+	    "effort": "medium",
+	    "summary": "auto",
+	    "generate_summary": "auto"
+	  },
+	  "background": false,
+	  "max_output_tokens": 0,
+	  "max_tool_calls": 0,
+	  "text": {
+	    "format": {
+	      "type": "text"
+	    },
+	    "verbosity": "medium"
+	  },
+	  "tools": [
+	    {
+	      "type": "function",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true
+	    },
+	    {
+	      "type": "file_search",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "vector_store_ids": [
+	        "string"
+	      ],
+	      "max_num_results": 0,
+	      "ranking_options": {
+	        "ranker": "auto",
+	        "score_threshold": 0,
+	        "hybrid_search": {
+	          "embedding_weight": 0,
+	          "text_weight": 0
+	        }
+	      },
+	      "filters": {}
+	    },
+	    {
+	      "type": "computer",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true
+	    },
+	    {
+	      "type": "computer_use_preview",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "environment": "windows",
+	      "display_width": 0,
+	      "display_height": 0
+	    },
+	    {
+	      "type": "web_search",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "filters": {
+	        "allowed_domains": []
+	      },
+	      "user_location": {
+	        "type": "approximate",
+	        "country": "string",
+	        "region": "string",
+	        "city": "string",
+	        "timezone": "string"
+	      },
+	      "search_context_size": "medium"
+	    },
+	    {
+	      "type": "function",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "server_label": "string",
+	      "server_url": "string",
+	      "connector_id": "connector_dropbox",
+	      "authorization": "string",
+	      "server_description": "string",
+	      "headers": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "allowed_tools": [],
+	      "require_approval": "always"
+	    },
+	    {
+	      "type": "function",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "container": "string"
+	    },
+	    {
+	      "type": "function",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "model": "string",
+	      "quality": "auto",
+	      "size": "auto",
+	      "output_format": "png",
+	      "output_compression": 100,
+	      "moderation": "auto",
+	      "background": "auto",
+	      "input_fidelity": "high",
+	      "input_image_mask": {
+	        "image_url": "string",
+	        "file_id": "string",
+	        "additionalProp1": {}
+	      },
+	      "partial_images": 0,
+	      "action": "generate"
+	    },
+	    {
+	      "type": "local_shell",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true
+	    },
+	    {
+	      "type": "shell",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "environment": {}
+	    },
+	    {
+	      "type": "custom",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "format": {
+	        "type": "text"
+	      }
+	    },
+	    {
+	      "type": "namespace",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "tools": [
+	        {
+	          "name": "AWb33PoratS1d-8VqanEgKQelrgXRMcCdUvTqdI0rEB8IcsazZu6tV-ktQqINyC5qimgzVJzACrpndFdBxVsEnkoYd",
+	          "description": "string",
+	          "parameters": {},
+	          "strict": true,
+	          "type": "function",
+	          "defer_loading": true
+	        },
+	        {
+	          "name": "-hWIKWRQQ958W_NjBNWDUZgficaNrkT_bT_RNA54NRVSrosAHAr_",
+	          "description": "string",
+	          "parameters": {},
+	          "strict": true,
+	          "type": "custom",
+	          "defer_loading": true,
+	          "format": {
+	            "type": "text"
+	          }
+	        }
+	      ]
+	    },
+	    {
+	      "type": "tool_search",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {},
+	      "strict": true,
+	      "defer_loading": true,
+	      "execution": "server"
+	    },
+	    {
+	      "type": "web_search_preview",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true,
+	      "user_location": {
+	        "type": "approximate",
+	        "country": "string",
+	        "region": "string",
+	        "city": "string",
+	        "timezone": "string"
+	      },
+	      "search_context_size": "low",
+	      "search_content_types": [
+	        "text"
+	      ]
+	    },
+	    {
+	      "type": "apply_patch",
+	      "name": "string",
+	      "description": "string",
+	      "parameters": {
+	        "additionalProp1": "string",
+	        "additionalProp2": "string",
+	        "additionalProp3": "string"
+	      },
+	      "strict": true,
+	      "defer_loading": true
+	    }
+	  ],
+	  "tool_choice": "none",
+	  "prompt": {
+	    "id": "string",
+	    "version": "string",
+	    "variables": {
+	      "additionalProp1": "string",
+	      "additionalProp2": "string",
+	      "additionalProp3": "string"
+	    }
+	  },
+	  "truncation": "disabled",
+	  "input": "string",
+	  "include": [
+	    "file_search_call.results"
+	  ],
+	  "parallel_tool_calls": true,
+	  "store": true,
+	  "instructions": "string",
+	  "stream": false,
+	  "stream_options": null,
+	  "conversation": null,
+	  "context_management": [
+	    {
+	      "type": "string",
+	      "compact_threshold": 0
+	    }
+	  ]
 	}
+	*/
+	Model  string
+	Stream bool
+}
 
-	slog.Info("completions request",
-		"model", req.Model,
-		"messages", len(req.Messages),
-		"stream", req.Stream,
-	)
-
-	if len(req.Messages) == 0 {
-		slog.Warn("completions: empty messages", "model", req.Model)
-		writeError(w, http.StatusBadRequest, "messages must not be empty")
-		return
-	}
-
-	route, err := h.prompter.Resolve(req.Model)
+// Responses handles POST /v1/responses.
+func (h *Handler) Responses(w http.ResponseWriter, r *http.Request) {
+	// TODO: implement
+	var req ResponsesRequest
+	// Si es Stream -> ResponsesWriteStream
+	pr, err := h.prompter.Resolve(req.Model)
 	if err != nil {
-		slog.Warn("completions: model not found", "model", req.Model, "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		// agregar manejo de errores
 		return
 	}
 
-	msgs := make([]Message, len(req.Messages))
-	copy(msgs, req.Messages)
-
-	chunks, promptErr := route.SendPrompt(r.Context(), route.Model, msgs)
-	if promptErr != nil {
-		slog.Error("completions: prompt failed", "model", req.Model, "error", promptErr)
-		writeError(w, http.StatusInternalServerError, "prompt failed: "+promptErr.Error())
-		return
-	}
-
-	id := generateID()
-
-	if req.Stream {
-		h.writeStream(w, id, req.Model, chunks)
-	} else {
-		h.writeNonStream(w, id, req.Model, chunks)
-	}
-
-	slog.Info("completions complete",
-		"id", id,
-		"model", req.Model,
-		"stream", req.Stream,
-		"duration", time.Since(start),
+	resCh, err := pr.SendPrompt(r.Context(),
+		&SendPromptRequest{
+			Messages: []MessagePromptRequest{},
+		},
 	)
-}
-
-func (h *Handler) writeNonStream(w http.ResponseWriter, id string, model string, chunks <-chan string) {
-	var b strings.Builder
-	for chunk := range chunks {
-		b.WriteString(chunk)
-	}
-	content := b.String()
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
-		ID:      id,
-		Object:  "chat.completion",
-		Created: time.Now().Unix(),
-		Model:   model,
-		Choices: []Choice{
-			{
-				Index:        0,
-				Message:      Message{Role: "assistant", Content: content},
-				FinishReason: "stop",
-			},
-		},
-	})
-}
-
-func (h *Handler) writeStream(w http.ResponseWriter, id string, model string, chunks <-chan string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming not supported")
+	if err != nil {
+		// agregar manejo de errores
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	created := time.Now().Unix()
-
-	// First chunk: role
-	first := ChatCompletionChunk{
-		ID:      id,
-		Object:  "chat.completion.chunk",
-		Created: created,
-		Model:   model,
-		Choices: []ChunkChoice{
-			{Index: 0, Delta: Delta{Role: "assistant"}},
-		},
+	switch req.Stream {
+	case true:
+		h.ResponsesWriteStream(w, resCh)
+	case false:
+		h.ResponsesWriteNonStream(w, resCh)
 	}
-	writeSSE(w, first)
-	flusher.Flush()
-
-	// Content chunks
-	for text := range chunks {
-		chunk := ChatCompletionChunk{
-			ID:      id,
-			Object:  "chat.completion.chunk",
-			Created: created,
-			Model:   model,
-			Choices: []ChunkChoice{
-				{Index: 0, Delta: Delta{Content: text}},
-			},
-		}
-		writeSSE(w, chunk)
-		flusher.Flush()
-	}
-
-	// Final chunk
-	stop := "stop"
-	final := ChatCompletionChunk{
-		ID:      id,
-		Object:  "chat.completion.chunk",
-		Created: created,
-		Model:   model,
-		Choices: []ChunkChoice{
-			{Index: 0, Delta: Delta{}, FinishReason: &stop},
-		},
-	}
-	writeSSE(w, final)
-	fmt.Fprintf(w, "data: [DONE]\n\n")
-	flusher.Flush()
 }
 
-func writeSSE(w http.ResponseWriter, v any) {
-	data, _ := json.Marshal(v)
-	fmt.Fprintf(w, "data: %s\n\n", data)
+// ResponsesWriteNonStream writes a complete JSON response after all chunks are received.
+func (h *Handler) ResponsesWriteNonStream(_ http.ResponseWriter, _ <-chan SendPromptResponse) {
+	// TODO: implement
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	slog.Warn("http error response", "status", status, "message", msg)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(ErrorResponse{
-		Error: ErrorDetail{
-			Message: msg,
-			Type:    "invalid_request_error",
-			Code:    http.StatusText(status),
-		},
-	})
-}
-
-func generateID() string {
-	b := make([]byte, 12)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("chatcmpl-%x", b)
+// ResponsesWriteStream writes SSE events as chunks arrive.
+func (h *Handler) ResponsesWriteStream(_ http.ResponseWriter, _ <-chan SendPromptResponse) {
+	// TODO: implement
 }

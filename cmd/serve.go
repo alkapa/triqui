@@ -15,7 +15,7 @@ import (
 	"triqui/config"
 	"triqui/registry"
 	"triqui/server"
-	acpbridge "triqui/server/acp"
+	"triqui/server/acp"
 
 	"github.com/spf13/cobra"
 )
@@ -45,19 +45,19 @@ func NewServeCmd() *cobra.Command {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			agents := make(map[string]*acpbridge.Agent)
+			agents := make(acp.AgentNameMapper, len(cfg.Agents))
 			for _, agentCfg := range cfg.Agents {
-				agent, agentErr := acpbridge.NewAgent(ctx, agentCfg.Name, agentCfg.Command)
+				agent, agentErr := acp.NewAgent(ctx, agentCfg.Name, agentCfg.Command)
 				if agentErr != nil {
 					for _, a := range agents {
 						a.Stop()
 					}
 					return fmt.Errorf("failed to start agent %s: %w", agentCfg.Name, agentErr)
 				}
-				agents[agentCfg.Name] = agent
+				agents.Set(agentCfg.Name, agent)
 			}
 
-			router := acpbridge.NewRouter(agents, cfg)
+			router := acp.NewRouter(agents, cfg)
 			handler := server.NewHandler(router)
 			srv := &http.Server{
 				Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
