@@ -27,11 +27,11 @@ func TestRouterResolveFindsModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if route.Agent != agent {
-		t.Fatal("wrong agent")
-	}
 	if route.Model != "opus" {
 		t.Fatalf("expected model opus, got %s", route.Model)
+	}
+	if route.SendPrompt == nil {
+		t.Fatal("expected SendPrompt to be set")
 	}
 }
 

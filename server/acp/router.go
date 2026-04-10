@@ -1,42 +1,37 @@
 package acp
 
 import (
+	"context"
 	"fmt"
 
 	"triqui/config"
+	"triqui/server"
 )
 
-// Route maps a model ID to the agent and underlying model name.
-type Route struct {
-	Agent *Agent
-	Model string
+type route struct {
+	agent *Agent
+	model string
 }
 
-// ModelInfo describes a model exposed by the proxy.
-type ModelInfo struct {
-	ID      string
-	OwnedBy string
-}
-
-// Router resolves model IDs to agents.
+// Router resolves model IDs to agents and implements server.Prompter.
 type Router struct {
-	models    map[string]Route
-	allModels []ModelInfo
+	models    map[string]route
+	allModels []server.ModelInfo
 }
 
 // NewRouter builds a Router from agents and config.
 func NewRouter(agents map[string]*Agent, cfg *config.Config) *Router {
-	models := make(map[string]Route)
-	var allModels []ModelInfo
+	models := make(map[string]route)
+	var allModels []server.ModelInfo
 
 	for _, agentCfg := range cfg.Agents {
 		agent := agents[agentCfg.Name]
 		for _, m := range agentCfg.Models {
-			models[m.ID] = Route{
-				Agent: agent,
-				Model: m.Model,
+			models[m.ID] = route{
+				agent: agent,
+				model: m.Model,
 			}
-			allModels = append(allModels, ModelInfo{
+			allModels = append(allModels, server.ModelInfo{
 				ID:      m.ID,
 				OwnedBy: agentCfg.Name,
 			})
@@ -49,16 +44,25 @@ func NewRouter(agents map[string]*Agent, cfg *config.Config) *Router {
 	}
 }
 
-// Resolve finds the route for a model ID.
-func (r *Router) Resolve(modelID string) (Route, error) {
-	route, ok := r.models[modelID]
+// Resolve finds the route for a model ID and returns a PromptRoute.
+func (r *Router) Resolve(modelID string) (server.PromptRoute, error) {
+	rt, ok := r.models[modelID]
 	if !ok {
-		return Route{}, fmt.Errorf("model %q not found", modelID)
+		return server.PromptRoute{}, fmt.Errorf("model %q not found", modelID)
 	}
-	return route, nil
+	return server.PromptRoute{
+		Model: rt.model,
+		SendPrompt: func(ctx context.Context, model string, messages []server.Message) (<-chan string, error) {
+			acpMsgs := make([]Message, len(messages))
+			for i, m := range messages {
+				acpMsgs[i] = Message{Role: m.Role, Content: m.Content}
+			}
+			return rt.agent.SendPrompt(ctx, model, acpMsgs)
+		},
+	}, nil
 }
 
 // AllModels returns all registered models.
-func (r *Router) AllModels() []ModelInfo {
+func (r *Router) AllModels() []server.ModelInfo {
 	return r.allModels
 }
