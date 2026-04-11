@@ -40,8 +40,8 @@ type KnownCLI struct {
 
 var Registry = []KnownCLI{
     {
-        Name:    "claude-code",
-        Command: "npx -y @zed-industries/claude-code-acp@latest",
+        Name:    "claude",
+        Command: "npx -y @zed-industries/claude-agent-acp",
         Models: []Model{
             {ID: "claude/haiku", Model: "haiku"},
             {ID: "claude/sonnet", Model: "sonnet"},
@@ -52,18 +52,21 @@ var Registry = []KnownCLI{
     },
     {
         Name:    "codex",
-        Command: "codex --acp",
+        Command: "codex-acp",  // Requiere compilar el binario manualmente, ver nota abajo
         Models: []Model{
-            {ID: "openai/o3", Model: "o3"},
-            {ID: "openai/o4-mini", Model: "o4-mini"},
+            {ID: "openai/gpt-5.4", Model: "gpt-5.4"},
+            {ID: "openai/gpt-5.4-mini", Model: "gpt-5.4-mini"},
+            {ID: "openai/gpt-5.3-codex", Model: "gpt-5.3-codex"},
         },
     },
     {
         Name:    "gemini",
         Command: "gemini --acp",
         Models: []Model{
-            {ID: "google/gemini-pro", Model: "gemini-pro"},
-            {ID: "google/gemini-flash", Model: "gemini-flash"},
+            {ID: "google/gemini-3-pro", Model: "gemini-3-pro-preview"},
+            {ID: "google/gemini-3-flash", Model: "gemini-3-flash-preview"},
+            {ID: "google/gemini-2.5-pro", Model: "gemini-2.5-pro"},
+            {ID: "google/gemini-2.5-flash", Model: "gemini-2.5-flash"},
         },
     },
 }
@@ -71,13 +74,15 @@ var Registry = []KnownCLI{
 
 Este registro se usa tanto por `init` como por `serve` (para los defaults cuando no hay yaml).
 
+**Nota sobre Codex:** Codex CLI de OpenAI no tiene soporte ACP nativo. El bridge ACP es un proyecto comunitario en Rust (`github.com/cola-io/codex-acp`) que requiere compilación manual con `make release`. El binario resultante `codex-acp` se comunica vía stdio con el protocolo ACP. El usuario debe tener el binario compilado en su PATH para que `triqui serve -c codex` funcione.
+
 ### `triqui init`
 
 Genera `triqui.yaml` en el directorio actual.
 
 ```
-$ triqui init --cli claude-code,codex
-Writing triqui.yaml with: claude-code, codex
+$ triqui init --cli claude,codex
+Writing triqui.yaml with: claude, codex
 Done! Edit triqui.yaml to customize model IDs.
 ```
 
@@ -96,8 +101,8 @@ Levanta el servidor HTTP.
 ```
 $ triqui serve
 $ triqui serve -p 3000
-$ triqui serve -c claude-code
-$ triqui serve -c claude-code,codex -p 9090
+$ triqui serve -c claude
+$ triqui serve -c claude,codex -p 9090
 $ triqui serve -a
 ```
 
@@ -127,8 +132,8 @@ server:
   port: 8080
 
 agents:
-  - name: "claude-code"
-    command: "npx -y @zed-industries/claude-code-acp@latest"
+  - name: "claude"
+    command: "npx -y @zed-industries/claude-agent-acp"
     models:
       - id: "claude/haiku"
         model: "haiku"
@@ -257,13 +262,13 @@ Retorna todos los modelos de todos los agents configurados.
       "id": "claude/haiku",
       "object": "model",
       "created": 1677610602,
-      "owned_by": "claude-code"
+      "owned_by": "claude"
     },
     {
       "id": "claude/opus",
       "object": "model",
       "created": 1677610602,
-      "owned_by": "claude-code"
+      "owned_by": "claude"
     }
   ]
 }

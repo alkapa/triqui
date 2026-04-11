@@ -147,7 +147,7 @@ func (p *PromptRoute) SendPrompt(ctx context.Context, in *server.SendPromptReque
 		}
 	}
 
-	chunkCh, err := p.agent.SendPrompt(ctx, p.model, blocks)
+	chunkCh, err := p.agent.SendPrompt(ctx, p.model, in.SessionKey, blocks)
 	if err != nil {
 		return nil, err
 	}

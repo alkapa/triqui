@@ -36,13 +36,20 @@ type Chunk struct {
 	MimeType string // ChunkImage
 }
 
+// sessionEntry holds the ACP session ID and model for a cached session.
+type sessionEntry struct {
+	sessionID acpsdk.SessionId
+	model     string
+}
+
 // Agent wraps an ACP subprocess and implements acp.Client in deny-all mode.
 type Agent struct {
-	name   string
-	conn   *acpsdk.ClientSideConnection
-	cmd    *exec.Cmd
-	mu     sync.Mutex
-	chunks chan Chunk
+	name     string
+	conn     *acpsdk.ClientSideConnection
+	cmd      *exec.Cmd
+	mu       sync.Mutex
+	chunks   chan Chunk
+	sessions map[string]*sessionEntry
 }
 
 // RequestPermission always cancels — triqui is a read-only proxy.
@@ -149,8 +156,9 @@ func NewAgent(ctx context.Context, name string, command string) (*Agent, error) 
 	slog.Info("agent subprocess started", "agent", name, "pid", cmd.Process.Pid)
 
 	agent := &Agent{
-		name: name,
-		cmd:  cmd,
+		name:     name,
+		cmd:      cmd,
+		sessions: make(map[string]*sessionEntry),
 	}
 
 	conn := acpsdk.NewClientSideConnection(agent, stdin, stdout)
@@ -171,51 +179,89 @@ func NewAgent(ctx context.Context, name string, command string) (*Agent, error) 
 	return agent, nil
 }
 
-// SendPrompt creates a new ACP session, sets the model, and sends a prompt.
-// It returns a channel of Chunk values that will be closed when the response is complete.
-func (a *Agent) SendPrompt(ctx context.Context, model string, blocks []acpsdk.ContentBlock) (<-chan Chunk, error) {
-	slog.Info("send prompt", "agent", a.name, "model", model, "blocks", len(blocks))
-	a.mu.Lock()
+// newSessionMeta returns the _meta payload that launches Claude Code in headless mode.
+func newSessionMeta() map[string]any {
+	return map[string]any{
+		"disableBuiltInTools": true,
+		"claudeCode": map[string]any{
+			"options": map[string]any{
+				"tools": []any{},
+			},
+		},
+	}
+}
 
-	ch := make(chan Chunk, 100)
-	a.chunks = ch
+// getOrCreateSession returns a cached ACP session for the given key and model,
+// creating one if it doesn't exist or if the model changed.
+func (a *Agent) getOrCreateSession(ctx context.Context, model, sessionKey string) (acpsdk.SessionId, error) {
+	if entry, ok := a.sessions[sessionKey]; ok && entry.model == model {
+		slog.Info("reusing session", "agent", a.name, "session_key", sessionKey, "session_id", entry.sessionID)
+		return entry.sessionID, nil
+	}
 
 	sess, err := a.conn.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        mustCwd(),
+		Cwd:        homeDir(),
 		McpServers: []acpsdk.McpServer{},
+		Meta:       newSessionMeta(),
 	})
 	if err != nil {
-		a.chunks = nil
-		a.mu.Unlock()
-		slog.Error("new session failed", "agent", a.name, "error", err)
-		return nil, fmt.Errorf("new session: %w", err)
+		return "", fmt.Errorf("new session: %w", err)
 	}
-	slog.Info("session created", "agent", a.name, "session_id", sess.SessionId)
+	slog.Info("session created", "agent", a.name, "session_key", sessionKey, "session_id", sess.SessionId)
 
 	if _, setErr := a.conn.SetSessionModel(ctx, acpsdk.SetSessionModelRequest{
 		SessionId: sess.SessionId,
 		ModelId:   acpsdk.ModelId(model),
 	}); setErr != nil {
-		a.chunks = nil
-		a.mu.Unlock()
-		slog.Error("set model failed", "agent", a.name, "model", model, "error", setErr)
-		return nil, fmt.Errorf("set model: %w", setErr)
+		return "", fmt.Errorf("set model: %w", setErr)
 	}
 	slog.Debug("model set", "agent", a.name, "model", model, "session_id", sess.SessionId)
+
+	a.sessions[sessionKey] = &sessionEntry{sessionID: sess.SessionId, model: model}
+	return sess.SessionId, nil
+}
+
+// SendPrompt resolves or creates an ACP session and sends a prompt.
+// When sessionKey is non-empty, the session is cached and reused across requests.
+// It returns a channel of Chunk values that will be closed when the response is complete.
+func (a *Agent) SendPrompt(ctx context.Context, model, sessionKey string, blocks []acpsdk.ContentBlock) (<-chan Chunk, error) {
+	slog.Info("send prompt", "agent", a.name, "model", model, "session_key", sessionKey, "blocks", len(blocks))
+	a.mu.Lock()
+
+	ch := make(chan Chunk, 100)
+	a.chunks = ch
+
+	// Use a per-request key when no explicit session key is provided.
+	key := sessionKey
+	reusable := key != ""
+	if !reusable {
+		key = fmt.Sprintf("_ephemeral_%p_%d", a, len(a.sessions))
+	}
+
+	sessID, err := a.getOrCreateSession(ctx, model, key)
+	if err != nil {
+		a.chunks = nil
+		a.mu.Unlock()
+		slog.Error("session setup failed", "agent", a.name, "error", err)
+		return nil, err
+	}
 
 	go func() {
 		defer func() {
 			close(ch)
 			a.chunks = nil
+			if !reusable {
+				delete(a.sessions, key)
+			}
 			a.mu.Unlock()
-			slog.Info("prompt complete", "agent", a.name, "session_id", sess.SessionId)
+			slog.Info("prompt complete", "agent", a.name, "session_id", sessID)
 		}()
 		_, promptErr := a.conn.Prompt(ctx, acpsdk.PromptRequest{
-			SessionId: sess.SessionId,
+			SessionId: sessID,
 			Prompt:    blocks,
 		})
 		if promptErr != nil {
-			slog.Error("prompt error", "agent", a.name, "session_id", sess.SessionId, "error", promptErr)
+			slog.Error("prompt error", "agent", a.name, "session_id", sessID, "error", promptErr)
 		}
 	}()
 
@@ -232,10 +278,9 @@ func (a *Agent) Stop() {
 	}
 }
 
-func mustCwd() string {
-	wd, err := os.Getwd()
-	if err != nil {
-		return "/"
+func homeDir() string {
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
 	}
-	return wd
+	return "/"
 }

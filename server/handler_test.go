@@ -906,3 +906,241 @@ func parseSSEEvents(body string) []sseEvent {
 	}
 	return events
 }
+
+// --- Chat Completions tests ---
+
+func TestParseChatMessages_stringContent(t *testing.T) {
+	tests := []struct {
+		name        string
+		messages    []chatMessage
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "single user message with string content",
+			messages: []chatMessage{
+				{Role: "user", Content: json.RawMessage(`"Hello"`)},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "user", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 1) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "Hello", msgs[0].Content[0].Text)
+			},
+			assertError: assert.NoError,
+		},
+		{
+			name: "multi-turn conversation",
+			messages: []chatMessage{
+				{Role: "system", Content: json.RawMessage(`"You are helpful"`)},
+				{Role: "user", Content: json.RawMessage(`"Hi"`)},
+				{Role: "assistant", Content: json.RawMessage(`"Hello!"`)},
+				{Role: "user", Content: json.RawMessage(`"How are you?"`)},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 4) &&
+					assert.Equal(t, "system", msgs[0].Role) &&
+					assert.Equal(t, "user", msgs[1].Role) &&
+					assert.Equal(t, "assistant", msgs[2].Role) &&
+					assert.Equal(t, "user", msgs[3].Role)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseChatMessages(tt.messages)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseChatMessages_multimodalContent(t *testing.T) {
+	tests := []struct {
+		name        string
+		messages    []chatMessage
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "text and image_url content parts",
+			messages: []chatMessage{
+				{Role: "user", Content: json.RawMessage(`[
+					{"type":"text","text":"Describe this"},
+					{"type":"image_url","image_url":{"url":"data:image/png;base64,abc123"}}
+				]`)},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Len(t, msgs[0].Content, 2) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "Describe this", msgs[0].Content[0].Text) &&
+					assert.Equal(t, ContentImage, msgs[0].Content[1].Kind) &&
+					assert.Equal(t, "abc123", msgs[0].Content[1].ImageB64) &&
+					assert.Equal(t, "image/png", msgs[0].Content[1].MimeType)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseChatMessages(tt.messages)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestCompletions_invalidJSON(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "invalid JSON returns 400",
+			body: "{invalid",
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				return assert.Equal(t, http.StatusBadRequest, rec.Code)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(&fakePrompter{})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tt.body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestCompletions_missingMessages(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "empty messages returns 400",
+			body: `{"model":"test","messages":[]}`,
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				return assert.Equal(t, http.StatusBadRequest, rec.Code)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(&fakePrompter{})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tt.body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestCompletions_nonStream(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "text chunks collected into single choice",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "Hello "},
+				{Kind: ChunkText, Text: "world!"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, http.StatusOK, rec.Code) {
+					return false
+				}
+				var resp map[string]any
+				json.Unmarshal(rec.Body.Bytes(), &resp)
+				return assert.Equal(t, "chat.completion", resp["object"]) &&
+					assert.Len(t, resp["choices"].([]any), 1) &&
+					assert.Equal(t, "Hello world!",
+						resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"]) &&
+					assert.Equal(t, "stop",
+						resp["choices"].([]any)[0].(map[string]any)["finish_reason"])
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			h := NewHandler(&fakePrompter{route: route})
+			body := `{"model":"test/m","messages":[{"role":"user","content":"hi"}],"stream":false}`
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestCompletions_stream(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "SSE stream with role, content deltas, finish_reason, and DONE",
+			chunks: []SendPromptResponse{
+				{Kind: ChunkText, Text: "Hi"},
+				{Kind: ChunkText, Text: " there"},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				if !assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type")) {
+					return false
+				}
+				body := rec.Body.String()
+				// Should have role chunk, 2 content chunks, finish chunk, DONE
+				lines := strings.Split(body, "\n")
+				var dataLines []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, "data: ") {
+						dataLines = append(dataLines, l)
+					}
+				}
+				// 1 role + 2 content + 1 finish + 1 DONE = 5 data lines
+				if !assert.Len(t, dataLines, 5) {
+					return false
+				}
+				// First data line: role
+				assert.Contains(t, dataLines[0], `"role":"assistant"`)
+				// Content deltas
+				assert.Contains(t, dataLines[1], `"content":"Hi"`)
+				assert.Contains(t, dataLines[2], `"content":" there"`)
+				// Finish reason
+				assert.Contains(t, dataLines[3], `"finish_reason":"stop"`)
+				// DONE
+				assert.Equal(t, "data: [DONE]", dataLines[4])
+				return true
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			h := NewHandler(&fakePrompter{route: route})
+			body := `{"model":"test/m","messages":[{"role":"user","content":"hi"}],"stream":true}`
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}

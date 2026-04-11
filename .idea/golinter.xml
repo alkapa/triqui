@@ -4,6 +4,7 @@
     <option name="enabledOnSave" value="true" />
   </component>
   <component name="GoLinterSettings">
+    <option name="customConfigFile" value="$PROJECT_DIR$/.golangci.yml" />
     <option name="enabledLinters">
       <list>
         <option value="intrange" />
@@ -120,5 +121,6 @@
       </list>
     </option>
     <option name="linterSelected" value="true" />
+    <option name="useCustomConfigFile" value="true" />
   </component>
 </project>

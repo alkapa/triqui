@@ -50,7 +50,8 @@ type MessagePromptRequest struct {
 
 // SendPromptRequest holds the messages for a prompt.
 type SendPromptRequest struct {
-	Messages []MessagePromptRequest
+	SessionKey string
+	Messages   []MessagePromptRequest
 }
 
 // ChunkKind distinguishes the type of response chunk.
@@ -215,6 +216,15 @@ type modelData struct {
 }
 
 // --- Helper functions ---
+
+// sessionKey derives a stable session identifier from the client's IP and User-Agent.
+func sessionKey(r *http.Request) string {
+	host := r.RemoteAddr
+	if ip, _, err := strings.Cut(host, ":"); err {
+		host = ip
+	}
+	return host + "|" + r.UserAgent()
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -398,7 +408,10 @@ func (h *Handler) Responses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resCh, err := pr.SendPrompt(r.Context(), &SendPromptRequest{Messages: msgs})
+	resCh, err := pr.SendPrompt(r.Context(), &SendPromptRequest{
+		SessionKey: sessionKey(r),
+		Messages:   msgs,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error",
 			fmt.Sprintf("failed to send prompt: %v", err))
@@ -561,4 +574,257 @@ func (h *Handler) responsesWriteStream(w http.ResponseWriter, model string, ch <
 	}
 
 	s.writeStreamClosing(textBuilder.String(), imageContents)
+}
+
+// --- Chat Completions types ---
+
+type completionsRequest struct {
+	Model    string        `json:"model"`
+	Messages []chatMessage `json:"messages"`
+	Stream   bool          `json:"stream"`
+}
+
+type chatMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type chatContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *chatImageURL `json:"image_url,omitempty"`
+}
+
+type chatImageURL struct {
+	URL string `json:"url"`
+}
+
+type chatCompletionResponse struct {
+	ID      string       `json:"id"`
+	Object  string       `json:"object"`
+	Created int64        `json:"created"`
+	Model   string       `json:"model"`
+	Choices []chatChoice `json:"choices"`
+	Usage   usageObject  `json:"usage"`
+}
+
+type chatChoice struct {
+	Index        int        `json:"index"`
+	Message      chatResMsg `json:"message"`
+	FinishReason string     `json:"finish_reason"`
+}
+
+type chatResMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatCompletionChunk struct {
+	ID      string            `json:"id"`
+	Object  string            `json:"object"`
+	Created int64             `json:"created"`
+	Model   string            `json:"model"`
+	Choices []chatChunkChoice `json:"choices"`
+}
+
+type chatChunkChoice struct {
+	Index        int       `json:"index"`
+	Delta        chatDelta `json:"delta"`
+	FinishReason *string   `json:"finish_reason"`
+}
+
+type chatDelta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+// parseChatMessages converts chat/completions messages into MessagePromptRequests.
+func parseChatMessages(messages []chatMessage) ([]MessagePromptRequest, error) {
+	msgs := make([]MessagePromptRequest, 0, len(messages))
+
+	for _, m := range messages {
+		if len(m.Content) == 0 {
+			continue
+		}
+
+		msg := MessagePromptRequest{Role: m.Role}
+
+		// Try as plain string.
+		var text string
+		if err := json.Unmarshal(m.Content, &text); err == nil {
+			msg.Content = []ContentPart{{Kind: ContentText, Text: text}}
+			msgs = append(msgs, msg)
+			continue
+		}
+
+		// Try as array of content parts (multimodal).
+		var parts []chatContentPart
+		if err := json.Unmarshal(m.Content, &parts); err != nil {
+			return nil, fmt.Errorf("invalid content for role %q: %w", m.Role, err)
+		}
+
+		for _, p := range parts {
+			switch p.Type {
+			case "text":
+				msg.Content = append(msg.Content, ContentPart{Kind: ContentText, Text: p.Text})
+			case "image_url":
+				if p.ImageURL == nil {
+					continue
+				}
+				b64, mime, err := parseImageURL(p.ImageURL.URL)
+				if err != nil {
+					return nil, fmt.Errorf("invalid image_url for role %q: %w", m.Role, err)
+				}
+				msg.Content = append(msg.Content, ContentPart{Kind: ContentImage, ImageB64: b64, MimeType: mime})
+			}
+		}
+
+		msgs = append(msgs, msg)
+	}
+
+	return msgs, nil
+}
+
+// writeSSEData writes a data-only SSE line (no event: prefix), used by chat/completions streaming.
+func writeSSEData(w http.ResponseWriter, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("failed to marshal SSE data", "error", err)
+		return
+	}
+	fmt.Fprintf(w, "data: %s\n\n", b)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Completions handles POST /v1/chat/completions.
+func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
+	var req completionsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error",
+			fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+
+	if req.Model == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "model is required")
+		return
+	}
+
+	if len(req.Messages) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "messages must not be empty")
+		return
+	}
+
+	msgs, err := parseChatMessages(req.Messages)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+
+	pr, err := h.prompter.Resolve(req.Model)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "model_not_found",
+			fmt.Sprintf("model %q not found: %v", req.Model, err))
+		return
+	}
+
+	resCh, err := pr.SendPrompt(r.Context(), &SendPromptRequest{
+		SessionKey: sessionKey(r),
+		Messages:   msgs,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error",
+			fmt.Sprintf("failed to send prompt: %v", err))
+		return
+	}
+
+	if req.Stream {
+		h.completionsWriteStream(w, req.Model, resCh)
+	} else {
+		h.completionsWriteNonStream(w, req.Model, resCh)
+	}
+}
+
+// completionsWriteNonStream collects all text chunks and writes a chat.completion JSON response.
+func (h *Handler) completionsWriteNonStream(w http.ResponseWriter, model string, ch <-chan SendPromptResponse) {
+	var sb strings.Builder
+	for chunk := range ch {
+		if chunk.Kind == ChunkText {
+			sb.WriteString(chunk.Text)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, chatCompletionResponse{
+		ID:      "chatcmpl-" + uuid.NewString(),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: []chatChoice{
+			{
+				Index:        0,
+				Message:      chatResMsg{Role: "assistant", Content: sb.String()},
+				FinishReason: "stop",
+			},
+		},
+		Usage: usageObject{},
+	})
+}
+
+// completionsWriteStream writes chat.completion.chunk SSE events.
+func (h *Handler) completionsWriteStream(w http.ResponseWriter, model string, ch <-chan SendPromptResponse) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	id := "chatcmpl-" + uuid.NewString()
+	created := time.Now().Unix()
+
+	// First chunk: role only.
+	writeSSEData(w, chatCompletionChunk{
+		ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
+		Choices: []chatChunkChoice{
+			{Index: 0, Delta: chatDelta{Role: "assistant"}},
+		},
+	})
+
+	// Content chunks.
+	for chunk := range ch {
+		if chunk.Kind != ChunkText {
+			continue
+		}
+		writeSSEData(w, chatCompletionChunk{
+			ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
+			Choices: []chatChunkChoice{
+				{Index: 0, Delta: chatDelta{Content: chunk.Text}},
+			},
+		})
+	}
+
+	// Final chunk: finish_reason.
+	stop := "stop"
+	writeSSEData(w, chatCompletionChunk{
+		ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
+		Choices: []chatChunkChoice{
+			{Index: 0, Delta: chatDelta{}, FinishReason: &stop},
+		},
+	})
+
+	fmt.Fprintf(w, "data: [DONE]\n\n")
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// CatchAll logs unhandled requests and returns 404.
+func (h *Handler) CatchAll(w http.ResponseWriter, r *http.Request) {
+	slog.Warn("unhandled request", //nolint:gosec // logged values are standard HTTP metadata, not user-controlled injection vectors
+		"method", r.Method,
+		"path", r.URL.Path,
+		"query", r.URL.RawQuery,
+		"user_agent", r.UserAgent(),
+	)
+	writeError(w, http.StatusNotFound, "not_found",
+		fmt.Sprintf("endpoint %s %s is not supported", r.Method, r.URL.Path))
 }

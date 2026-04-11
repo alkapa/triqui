@@ -1,0 +1,16 @@
+server:
+    port: 9999
+agents:
+    - name: claude
+      command: npx -y @agentclientprotocol/claude-agent-acp
+      models:
+        - id: claude/haiku
+          model: haiku
+        - id: claude/sonnet
+          model: sonnet
+        - id: claude/sonnet-1m
+          model: sonnet[1m]
+        - id: claude/opus
+          model: opus
+        - id: claude/opus-1m
+          model: opus[1m]
