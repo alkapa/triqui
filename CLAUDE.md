@@ -4,15 +4,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Triqui is an OpenAI-compatible HTTP proxy that translates requests to ACP (Agent Client Protocol) sessions against agent CLIs (Claude Code, Codex, Gemini, etc.) running as local subprocesses. It exposes `POST /v1/chat/completions` and `GET /v1/models`.
+Triqui is an OpenAI-compatible HTTP proxy that translates requests to ACP (Agent Client Protocol) sessions against agent CLIs (Claude Code, Codex, Gemini, etc.) running as local subprocesses. It exposes `POST /v1/chat/completions`, `POST /v1/responses`, and `GET /v1/models`.
 
 ## Status
 
-Pre-implementation. Only skeleton files exist. See the implementation plan for task order.
+Core implementation complete. The proxy is functional end-to-end: CLI commands, config loading, HTTP handlers with streaming SSE, and ACP subprocess management all work.
 
-**Exists now:** `main.go` (empty), `server/serve.go` (Handler interface + mux), `server/acp/claude.go` (to be replaced by `agent.go`).
-
-**Planned (not yet created):** `cmd/`, `registry/`, `config/`, `server/types.go`, `server/handler.go`, `server/acp/agent.go`, `server/acp/router.go`.
+**Implemented:**
+- `main.go` — Cobra root command entry point
+- `cmd/init.go` — `triqui init` generates `triqui.yaml` from registry
+- `cmd/serve.go` — `triqui serve` starts the HTTP proxy with graceful shutdown
+- `config/config.go` — Loads and validates `triqui.yaml`
+- `registry/registry.go` — Hardcoded known CLIs (Claude, Codex, Gemini) with default models
+- `server/serve.go` — HTTP mux with logging and request-dump middleware
+- `server/handler.go` — OpenAI-compatible handlers for `/v1/chat/completions`, `/v1/responses`, and `/v1/models` (streaming + non-streaming)
+- `server/acp/agent.go` — ACP subprocess wrapper with deny-all permissions and chunk streaming
+- `server/acp/router.go` — Model ID to agent routing, content translation to ACP blocks
 
 ## Commands
 
@@ -43,7 +50,7 @@ HTTP Client -> server.Handler -> acp.Router -> acp.Agent -> CLI subprocess (via 
 
 - **`registry/`** — Hardcoded registry of known ACP CLIs (claude, codex, gemini) with their commands and default models. Used by both `init` and `serve`.
 - **`config/`** — Loads and validates `triqui.yaml`. Config can also be built from registry defaults when using CLI flags.
-- **`server/`** — HTTP mux (`serve.go`), OpenAI-compatible types (`types.go`), and request handler (`handler.go`).
+- **`server/`** — HTTP mux (`serve.go`) and request handler (`handler.go`) with OpenAI-compatible types defined inline.
 - **`server/acp/`** — `Agent` struct implements `acp.Client` in deny-all mode (no file ops, no terminal, no permissions). `Router` maps model IDs to agents. Each agent owns one subprocess and serializes requests via mutex.
 - **`cmd/`** — Cobra commands: `init` generates yaml, `serve` starts the proxy.
 
@@ -146,9 +153,13 @@ make hooks
 
 - Design spec: `docs/superpowers/specs/2026-04-09-openai-proxy-design.md`
 - Implementation plan: `docs/superpowers/plans/2026-04-09-openai-proxy-plan.md`
+- Responses API spec: `docs/superpowers/specs/2026-04-10-handler-responses-api-design.md`
+- Responses API plan: `docs/superpowers/plans/2026-04-10-handler-responses-api-plan.md`
 
 ## Dependencies
 
 - `github.com/coder/acp-go-sdk` — ACP protocol SDK (stdio JSON-RPC)
 - `github.com/spf13/cobra` — CLI framework
 - `gopkg.in/yaml.v3` — YAML config parsing
+- `github.com/google/uuid` — UUID generation for response/message IDs
+- `github.com/stretchr/testify` — Test assertions (dev only)
