@@ -32,14 +32,18 @@ const (
 	ContentText ContentKind = iota
 	// ContentImage indicates a base64-encoded image content part.
 	ContentImage
+	// ContentToolResult indicates a tool execution result from the client.
+	ContentToolResult
 )
 
 // ContentPart is a single piece of content within a message.
 type ContentPart struct {
-	Kind     ContentKind
-	Text     string // when Kind == ContentText
-	ImageB64 string // when Kind == ContentImage
-	MimeType string // when Kind == ContentImage
+	Kind         ContentKind
+	Text         string // when Kind == ContentText or ContentToolResult
+	ImageB64     string // when Kind == ContentImage
+	MimeType     string // when Kind == ContentImage
+	ToolCallID   string // when Kind == ContentToolResult
+	ToolCallName string // when Kind == ContentToolResult
 }
 
 // MessagePromptRequest represents a single chat message with multi-part content.
@@ -48,10 +52,25 @@ type MessagePromptRequest struct {
 	Content []ContentPart
 }
 
+// ToolDefinition describes a tool the client has made available.
+type ToolDefinition struct {
+	Name        string
+	Description string
+	Parameters  json.RawMessage
+}
+
+// ToolCall represents a tool invocation proposed by the model.
+type ToolCall struct {
+	ID        string
+	Name      string
+	Arguments string // JSON string
+}
+
 // SendPromptRequest holds the messages for a prompt.
 type SendPromptRequest struct {
 	SessionKey string
 	Messages   []MessagePromptRequest
+	Tools      []ToolDefinition
 }
 
 // ChunkKind distinguishes the type of response chunk.
@@ -64,14 +83,17 @@ const (
 	ChunkThought
 	// ChunkImage is an image chunk from the agent's response.
 	ChunkImage
+	// ChunkToolCall indicates tool calls extracted from the agent's response.
+	ChunkToolCall
 )
 
 // SendPromptResponse is a single chunk of a prompt response.
 type SendPromptResponse struct {
-	Kind     ChunkKind
-	Text     string // ChunkText and ChunkThought
-	ImageB64 string // ChunkImage
-	MimeType string // ChunkImage
+	Kind      ChunkKind
+	Text      string     // ChunkText and ChunkThought
+	ImageB64  string     // ChunkImage
+	MimeType  string     // ChunkImage
+	ToolCalls []ToolCall // ChunkToolCall
 }
 
 // Model describes a model exposed by the proxy.
@@ -233,6 +255,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		slog.Error("failed to write JSON response", "error", err)
 	}
 }
+
+func strPtr(s string) *string { return &s }
 
 func writeError(w http.ResponseWriter, status int, errType string, msg string) {
 	writeJSON(w, status, errorResponse{
@@ -582,11 +606,36 @@ type completionsRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Stream   bool          `json:"stream"`
+	Tools    []openaiTool  `json:"tools,omitempty"`
+}
+
+type openaiTool struct {
+	Type     string             `json:"type"`
+	Function openaiToolFunction `json:"function"`
+}
+
+type openaiToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type openaiToolCall struct {
+	ID       string                 `json:"id"`
+	Type     string                 `json:"type"`
+	Function openaiToolCallFunction `json:"function"`
+}
+
+type openaiToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 
 type chatContentPart struct {
@@ -615,8 +664,9 @@ type chatChoice struct {
 }
 
 type chatResMsg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string           `json:"role"`
+	Content   *string          `json:"content"`
+	ToolCalls []openaiToolCall `json:"tool_calls,omitempty"`
 }
 
 type chatCompletionChunk struct {
@@ -634,8 +684,9 @@ type chatChunkChoice struct {
 }
 
 type chatDelta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Role      string           `json:"role,omitempty"`
+	Content   string           `json:"content,omitempty"`
+	ToolCalls []openaiToolCall `json:"tool_calls,omitempty"`
 }
 
 // parseChatMessages converts chat/completions messages into MessagePromptRequests.
@@ -643,11 +694,35 @@ func parseChatMessages(messages []chatMessage) ([]MessagePromptRequest, error) {
 	msgs := make([]MessagePromptRequest, 0, len(messages))
 
 	for _, m := range messages {
-		if len(m.Content) == 0 {
+		msg := MessagePromptRequest{Role: m.Role}
+
+		// Handle assistant messages that carry tool_calls (multi-turn context).
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			var calls []openaiToolCall
+			if err := json.Unmarshal(m.ToolCalls, &calls); err != nil {
+				return nil, fmt.Errorf("invalid tool_calls for assistant message: %w", err)
+			}
+			summary := formatAssistantToolCalls(calls)
+			msg.Content = []ContentPart{{Kind: ContentText, Text: summary}}
+			msgs = append(msgs, msg)
 			continue
 		}
 
-		msg := MessagePromptRequest{Role: m.Role}
+		// Handle tool result messages.
+		if m.Role == "tool" {
+			text := extractText(m.Content)
+			msg.Content = []ContentPart{{
+				Kind:       ContentToolResult,
+				Text:       text,
+				ToolCallID: m.ToolCallID,
+			}}
+			msgs = append(msgs, msg)
+			continue
+		}
+
+		if len(m.Content) == 0 {
+			continue
+		}
 
 		// Try as plain string.
 		var text string
@@ -683,6 +758,28 @@ func parseChatMessages(messages []chatMessage) ([]MessagePromptRequest, error) {
 	}
 
 	return msgs, nil
+}
+
+// extractText gets the text content from a raw JSON message content field.
+func extractText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return string(raw)
+}
+
+// formatAssistantToolCalls creates a text summary of tool calls the assistant previously made.
+func formatAssistantToolCalls(calls []openaiToolCall) string {
+	var b strings.Builder
+	b.WriteString("[assistant called tools]\n")
+	for _, c := range calls {
+		fmt.Fprintf(&b, "- %s (call_id=%s): %s\n", c.Function.Name, c.ID, c.Function.Arguments)
+	}
+	return b.String()
 }
 
 // writeSSEData writes a data-only SSE line (no event: prefix), used by chat/completions streaming.
@@ -730,9 +827,19 @@ func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var tools []ToolDefinition
+	for _, t := range req.Tools {
+		tools = append(tools, ToolDefinition{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			Parameters:  t.Function.Parameters,
+		})
+	}
+
 	resCh, err := pr.SendPrompt(r.Context(), &SendPromptRequest{
 		SessionKey: sessionKey(r),
 		Messages:   msgs,
+		Tools:      tools,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error",
@@ -750,10 +857,24 @@ func (h *Handler) Completions(w http.ResponseWriter, r *http.Request) {
 // completionsWriteNonStream collects all text chunks and writes a chat.completion JSON response.
 func (h *Handler) completionsWriteNonStream(w http.ResponseWriter, model string, ch <-chan SendPromptResponse) {
 	var sb strings.Builder
+	var toolCalls []ToolCall
 	for chunk := range ch {
-		if chunk.Kind == ChunkText {
+		switch chunk.Kind {
+		case ChunkText:
 			sb.WriteString(chunk.Text)
+		case ChunkToolCall:
+			toolCalls = append(toolCalls, chunk.ToolCalls...)
 		}
+	}
+
+	msg := chatResMsg{Role: "assistant"}
+	finishReason := "stop"
+
+	if len(toolCalls) > 0 {
+		finishReason = "tool_calls"
+		msg.ToolCalls = toOpenAIToolCalls(toolCalls)
+	} else {
+		msg.Content = strPtr(sb.String())
 	}
 
 	writeJSON(w, http.StatusOK, chatCompletionResponse{
@@ -764,12 +885,28 @@ func (h *Handler) completionsWriteNonStream(w http.ResponseWriter, model string,
 		Choices: []chatChoice{
 			{
 				Index:        0,
-				Message:      chatResMsg{Role: "assistant", Content: sb.String()},
-				FinishReason: "stop",
+				Message:      msg,
+				FinishReason: finishReason,
 			},
 		},
 		Usage: usageObject{},
 	})
+}
+
+// toOpenAIToolCalls converts internal ToolCalls to OpenAI format.
+func toOpenAIToolCalls(calls []ToolCall) []openaiToolCall {
+	out := make([]openaiToolCall, len(calls))
+	for i, c := range calls {
+		out[i] = openaiToolCall{
+			ID:   c.ID,
+			Type: "function",
+			Function: openaiToolCallFunction{
+				Name:      c.Name,
+				Arguments: c.Arguments,
+			},
+		}
+	}
+	return out
 }
 
 // completionsWriteStream writes chat.completion.chunk SSE events.
@@ -789,25 +926,41 @@ func (h *Handler) completionsWriteStream(w http.ResponseWriter, model string, ch
 		},
 	})
 
-	// Content chunks.
+	// Content and tool call chunks.
+	var toolCalls []ToolCall
 	for chunk := range ch {
-		if chunk.Kind != ChunkText {
-			continue
+		switch chunk.Kind {
+		case ChunkText:
+			writeSSEData(w, chatCompletionChunk{
+				ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
+				Choices: []chatChunkChoice{
+					{Index: 0, Delta: chatDelta{Content: chunk.Text}},
+				},
+			})
+		case ChunkToolCall:
+			toolCalls = append(toolCalls, chunk.ToolCalls...)
 		}
+	}
+
+	// Emit tool call deltas if any were collected.
+	if len(toolCalls) > 0 {
 		writeSSEData(w, chatCompletionChunk{
 			ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
 			Choices: []chatChunkChoice{
-				{Index: 0, Delta: chatDelta{Content: chunk.Text}},
+				{Index: 0, Delta: chatDelta{ToolCalls: toOpenAIToolCalls(toolCalls)}},
 			},
 		})
 	}
 
 	// Final chunk: finish_reason.
-	stop := "stop"
+	finishReason := "stop"
+	if len(toolCalls) > 0 {
+		finishReason = "tool_calls"
+	}
 	writeSSEData(w, chatCompletionChunk{
 		ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
 		Choices: []chatChunkChoice{
-			{Index: 0, Delta: chatDelta{}, FinishReason: &stop},
+			{Index: 0, Delta: chatDelta{}, FinishReason: &finishReason},
 		},
 	})
 

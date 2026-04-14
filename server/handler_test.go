@@ -1144,3 +1144,223 @@ func TestCompletions_stream(t *testing.T) {
 		})
 	}
 }
+
+// --- Tool call parsing tests ---
+
+func TestParseChatMessages_toolRole(t *testing.T) {
+	tests := []struct {
+		name        string
+		messages    []chatMessage
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "tool result message",
+			messages: []chatMessage{
+				{
+					Role:       "tool",
+					Content:    json.RawMessage(`"temp is 18C"`),
+					ToolCallID: "call_1",
+				},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "tool", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 1) &&
+					assert.Equal(t, ContentToolResult, msgs[0].Content[0].Kind) &&
+					assert.Equal(t, "call_1", msgs[0].Content[0].ToolCallID) &&
+					assert.Equal(t, "temp is 18C", msgs[0].Content[0].Text)
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseChatMessages(tt.messages)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+func TestParseChatMessages_assistantWithToolCalls(t *testing.T) {
+	tests := []struct {
+		name        string
+		messages    []chatMessage
+		assertValue assert.ValueAssertionFunc
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "assistant with tool_calls is preserved as text context",
+			messages: []chatMessage{
+				{
+					Role:      "assistant",
+					Content:   json.RawMessage(`null`),
+					ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"Paris\"}"}}]`),
+				},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				msgs := i.([]MessagePromptRequest)
+				return assert.Len(t, msgs, 1) &&
+					assert.Equal(t, "assistant", msgs[0].Role) &&
+					assert.Len(t, msgs[0].Content, 1) &&
+					assert.Equal(t, ContentText, msgs[0].Content[0].Kind) &&
+					assert.Contains(t, msgs[0].Content[0].Text, "get_weather") &&
+					assert.Contains(t, msgs[0].Content[0].Text, "call_1")
+			},
+			assertError: assert.NoError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseChatMessages(tt.messages)
+			tt.assertError(t, err)
+			tt.assertValue(t, got)
+		})
+	}
+}
+
+// --- Tool call response tests ---
+
+func TestCompletions_nonStream_toolCalls(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "tool calls returned with finish_reason tool_calls",
+			chunks: []SendPromptResponse{
+				{
+					Kind: ChunkToolCall,
+					ToolCalls: []ToolCall{
+						{ID: "call_1", Name: "get_weather", Arguments: `{"location":"Paris"}`},
+					},
+				},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				var resp chatCompletionResponse
+				if !assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp)) {
+					return false
+				}
+				if !assert.Len(t, resp.Choices, 1) {
+					return false
+				}
+				c := resp.Choices[0]
+				return assert.Equal(t, "tool_calls", c.FinishReason) &&
+					assert.Nil(t, c.Message.Content) &&
+					assert.Len(t, c.Message.ToolCalls, 1) &&
+					assert.Equal(t, "call_1", c.Message.ToolCalls[0].ID) &&
+					assert.Equal(t, "function", c.Message.ToolCalls[0].Type) &&
+					assert.Equal(t, "get_weather", c.Message.ToolCalls[0].Function.Name) &&
+					assert.Equal(t, `{"location":"Paris"}`, c.Message.ToolCalls[0].Function.Arguments)
+			},
+		},
+		{
+			name: "multiple tool calls in single response",
+			chunks: []SendPromptResponse{
+				{
+					Kind: ChunkToolCall,
+					ToolCalls: []ToolCall{
+						{ID: "call_1", Name: "get_weather", Arguments: `{"location":"Paris"}`},
+						{ID: "call_2", Name: "search", Arguments: `{"query":"restaurants"}`},
+					},
+				},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				var resp chatCompletionResponse
+				if !assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp)) {
+					return false
+				}
+				c := resp.Choices[0]
+				return assert.Equal(t, "tool_calls", c.FinishReason) &&
+					assert.Len(t, c.Message.ToolCalls, 2) &&
+					assert.Equal(t, "get_weather", c.Message.ToolCalls[0].Function.Name) &&
+					assert.Equal(t, "search", c.Message.ToolCalls[1].Function.Name)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			h := NewHandler(&fakePrompter{route: route})
+			body := `{"model":"test/m","messages":[{"role":"user","content":"hi"}]}`
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
+
+func TestCompletions_stream_toolCalls(t *testing.T) {
+	tests := []struct {
+		name        string
+		chunks      []SendPromptResponse
+		assertValue assert.ValueAssertionFunc
+	}{
+		{
+			name: "streamed tool calls with finish_reason tool_calls",
+			chunks: []SendPromptResponse{
+				{
+					Kind: ChunkToolCall,
+					ToolCalls: []ToolCall{
+						{ID: "call_1", Name: "get_weather", Arguments: `{"location":"Paris"}`},
+					},
+				},
+			},
+			assertValue: func(t assert.TestingT, i interface{}, _ ...interface{}) bool {
+				rec := i.(*httptest.ResponseRecorder)
+				body := rec.Body.String()
+				lines := strings.Split(body, "\n")
+				var dataLines []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, "data: ") {
+						dataLines = append(dataLines, l)
+					}
+				}
+				// Expect: role chunk, tool_calls chunk, finish chunk, [DONE]
+				if !assert.GreaterOrEqual(t, len(dataLines), 3) {
+					return false
+				}
+				// Check tool_calls chunk contains the tool call.
+				var foundToolCall bool
+				var foundFinish bool
+				for _, dl := range dataLines {
+					if dl == "data: [DONE]" {
+						continue
+					}
+					raw := strings.TrimPrefix(dl, "data: ")
+					var chunk chatCompletionChunk
+					if json.Unmarshal([]byte(raw), &chunk) != nil {
+						continue
+					}
+					if len(chunk.Choices) > 0 && len(chunk.Choices[0].Delta.ToolCalls) > 0 {
+						tc := chunk.Choices[0].Delta.ToolCalls[0]
+						foundToolCall = assert.Equal(t, "call_1", tc.ID) &&
+							assert.Equal(t, "get_weather", tc.Function.Name)
+					}
+					if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != nil && *chunk.Choices[0].FinishReason == "tool_calls" {
+						foundFinish = true
+					}
+				}
+				return assert.True(t, foundToolCall, "expected tool_call delta chunk") &&
+					assert.True(t, foundFinish, "expected finish_reason tool_calls")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &fakePromptRoute{chunks: tt.chunks}
+			h := NewHandler(&fakePrompter{route: route})
+			body := `{"model":"test/m","messages":[{"role":"user","content":"hi"}],"stream":true}`
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			h.Completions(rec, req)
+			tt.assertValue(t, rec)
+		})
+	}
+}
