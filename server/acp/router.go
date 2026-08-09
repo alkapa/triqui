@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"triqui/config"
 	"triqui/server"
+	"triqui/server/toolprompt"
 )
 
 type (
@@ -136,7 +138,34 @@ func (r *Router) Models() []server.Model {
 // SendPrompt translates ContentParts to ACP ContentBlocks and forwards the prompt to the agent.
 func (p *PromptRoute) SendPrompt(ctx context.Context, in *server.SendPromptRequest) (<-chan server.SendPromptResponse, error) {
 	var blocks []acpsdk.ContentBlock
+
+	// Inject tool definitions as a system prompt when tools are provided.
+	hasTools := len(in.Tools) > 0
+	if hasTools {
+		defs := make([]toolprompt.ToolDef, len(in.Tools))
+		for i, t := range in.Tools {
+			defs[i] = toolprompt.ToolDef{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.Parameters,
+			}
+		}
+		blocks = append(blocks, acpsdk.TextBlock("[system] "+toolprompt.BuildSystemPrompt(defs)))
+	}
+
 	for _, msg := range in.Messages {
+		// Handle tool result messages.
+		if msg.Role == "tool" {
+			for _, part := range msg.Content {
+				if part.Kind == server.ContentToolResult {
+					blocks = append(blocks, acpsdk.TextBlock(
+						toolprompt.FormatToolResult(part.ToolCallID, part.ToolCallName, part.Text),
+					))
+				}
+			}
+			continue
+		}
+
 		for _, part := range msg.Content {
 			switch part.Kind {
 			case server.ContentText:
@@ -156,19 +185,62 @@ func (p *PromptRoute) SendPrompt(ctx context.Context, in *server.SendPromptReque
 
 	go func() {
 		defer close(out)
+
+		if !hasTools {
+			// No tools: forward chunks directly (existing behavior).
+			for chunk := range chunkCh {
+				out <- translateChunk(chunk)
+			}
+			return
+		}
+
+		// With tools: buffer all text, then check for tool calls.
+		var allText strings.Builder
+		var nonTextChunks []server.SendPromptResponse
 		for chunk := range chunkCh {
-			var resp server.SendPromptResponse
 			switch chunk.Kind {
 			case ChunkText:
-				resp = server.SendPromptResponse{Kind: server.ChunkText, Text: chunk.Text}
-			case ChunkThought:
-				resp = server.SendPromptResponse{Kind: server.ChunkThought, Text: chunk.Text}
-			case ChunkImage:
-				resp = server.SendPromptResponse{Kind: server.ChunkImage, ImageB64: chunk.ImageB64, MimeType: chunk.MimeType}
+				allText.WriteString(chunk.Text)
+			default:
+				nonTextChunks = append(nonTextChunks, translateChunk(chunk))
 			}
-			out <- resp
+		}
+
+		calls, remaining, err := toolprompt.ParseToolCalls(allText.String())
+		if err != nil {
+			slog.Warn("tool call parse error, treating as text", "error", err)
+			calls = nil
+			remaining = allText.String()
+		}
+
+		if len(calls) > 0 {
+			serverCalls := make([]server.ToolCall, len(calls))
+			for i, c := range calls {
+				serverCalls[i] = server.ToolCall{ID: c.ID, Name: c.Name, Arguments: c.Arguments}
+			}
+			out <- server.SendPromptResponse{Kind: server.ChunkToolCall, ToolCalls: serverCalls}
+		}
+		if remaining != "" {
+			out <- server.SendPromptResponse{Kind: server.ChunkText, Text: remaining}
+		}
+		for _, c := range nonTextChunks {
+			out <- c
 		}
 	}()
 
 	return out, nil
+}
+
+// translateChunk converts an internal ACP Chunk to a server.SendPromptResponse.
+func translateChunk(chunk Chunk) server.SendPromptResponse {
+	switch chunk.Kind {
+	case ChunkText:
+		return server.SendPromptResponse{Kind: server.ChunkText, Text: chunk.Text}
+	case ChunkThought:
+		return server.SendPromptResponse{Kind: server.ChunkThought, Text: chunk.Text}
+	case ChunkImage:
+		return server.SendPromptResponse{Kind: server.ChunkImage, ImageB64: chunk.ImageB64, MimeType: chunk.MimeType}
+	default:
+		return server.SendPromptResponse{}
+	}
 }
